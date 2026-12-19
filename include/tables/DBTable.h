@@ -94,7 +94,8 @@ protected:
 
 template<typename TableRow>
 DBTable<TableRow>::DBTable(const std::string table)
-: DBTableBase(table), mReadEpoch(false) {
+: DBTableBase(table), mReadEpoch(false), mDatabase(NULL), mTable(NULL), mIndex(NULL),
+  mCurrentTransaction(NULL), mCurrentOperation(NULL), mCurrentRow(NULL) {
 
 }
 
@@ -184,6 +185,9 @@ void DBTable<TableRow>::close() {
   mCurrentTransaction->close();
   mCurrentOperation = NULL;
   mCurrentTransaction = NULL;
+  // getColumnValues allocates the array; the NdbRecAttrs it points to belong to the closed transaction.
+  delete[] mCurrentRow;
+  mCurrentRow = NULL;
   LOG_DEBUG(getName() << " -- Close Transaction");
 }
 
@@ -400,6 +404,7 @@ std::vector<TableRow> DBTable<TableRow>::doRead(Ndb* connection, AnyVec& pks){
   std::vector<TableRow> results;
   for(Rows::iterator it=rows.begin(); it != rows.end(); ++it){
     results.push_back(getRow(*it));
+    delete[] *it;
   }
   close();
   return results;

@@ -65,8 +65,9 @@ void ProjectsElasticSearch::process(std::vector<eBulk>* bulks) {
       eBulk bulk = *it;
       for(eEvent event : bulk.mEvents){
         if(!bulkRequest(event)){
-          LOG_FATAL("Failure while processing log : " << event.getLogHandler
-          ()->getDescription() << std::endl << event.getJSON());
+          const LogHandler* handler = event.getLogHandler();
+          LOG_FATAL("Failure while processing log : " << (handler == nullptr ? "N/A" : handler->getDescription())
+          << std::endl << event.getJSON());
         }
       }
       if (mStats) {
@@ -74,15 +75,26 @@ void ProjectsElasticSearch::process(std::vector<eBulk>* bulks) {
       }
     }
   }
+
+  // The reader or tailer that built a bulk allocates one handler per log row; this is their last use.
+  for (const eBulk& bulk : *bulks) {
+    for (const LogHandler* handler : bulk.mLogHandlers) {
+      delete handler;
+    }
+  }
 }
 
 
 bool ProjectsElasticSearch::bulkRequest(eEvent& event) {
   if (httpPostRequest(mElasticBulkAddr, event.getJSON()).mSuccess){
-    if(event.getLogHandler()->getType() == LogType::FSLOG){
-      event.getLogHandler()->removeLog(mConn.hopsConnection);
-    }else if(event.getLogHandler()->getType() == LogType::HOPSWORKSLOG){
-      event.getLogHandler()->removeLog(mConn.hopsworksConnection);
+    const LogHandler* handler = event.getLogHandler();
+    if(handler == nullptr){
+      return true;
+    }
+    if(handler->getType() == LogType::FSLOG){
+      handler->removeLog(mConn.hopsConnection);
+    }else if(handler->getType() == LogType::HOPSWORKSLOG){
+      handler->removeLog(mConn.hopsworksConnection);
     }
     return true;
   }

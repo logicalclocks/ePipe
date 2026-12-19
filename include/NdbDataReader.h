@@ -103,7 +103,8 @@ void NdbDataReader<Data, Conn>::run() {
       LOG_DEBUG("Reader-" << mReaderId << " processing batch " << batch.mIndex << " of size [" << batch.mDataBatch->size() << "] took "
           << getTimeDiffInMilliseconds(bulk.mStartProcessing, bulk.mEndProcessing) << " msec");
     }
-
+    // The batcher allocates each batch and hands it to this reader alone.
+    delete batch.mDataBatch;
   }
 }
 

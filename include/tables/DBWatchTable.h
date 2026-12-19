@@ -38,6 +38,7 @@ enum LogType{
 };
 
 struct LogHandler{
+  virtual ~LogHandler() = default;
   virtual void removeLog(Ndb* connection) const= 0;
   virtual LogType getType() const = 0;
   virtual std::string getDescription() const = 0;
