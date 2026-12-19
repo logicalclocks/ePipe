@@ -19,7 +19,9 @@
 
 #ifndef TIMEDRESTBATCHER_H
 #define TIMEDRESTBATCHER_H
-#include "Batcher.h"
+#include "common.h"
+#include <atomic>
+#include <deque>
 #include "rapidjson/document.h"
 #include "Utils.h"
 #include "ConcurrentQueue.h"
@@ -41,15 +43,16 @@ struct eEvent{
     Project = 3
   };
 
-  eEvent(const LogHandler* ptr, const ptime arrivalTime, const
+  // key: the _id of the document the event writes, which decides the request lane it takes. An
+  // empty json removes the log row without writing a document.
+  eEvent(const LogHandler* ptr, const Int64 key, const ptime arrivalTime, const
   std::string json, const EventType eventType, const AssetType assetType) 
-  : mLogHandler(ptr), mArrivalTime(arrivalTime), mEventType(eventType), mAssetType(assetType){
-    mJSON = json + "\n";
+  : mLogHandler(ptr), mKey(key), mArrivalTime(arrivalTime), mEventType(eventType), mAssetType(assetType){
+    mJSON = json.empty() ? json : json + "\n";
   }
 
- eEvent(const LogHandler* ptr, const ptime arrivalTime, const
-  std::string json) : eEvent(ptr, arrivalTime, json, EventType::EventNA, AssetType::AssetNA){
- 
+  Int64 getKey() const {
+    return mKey;
   }
 
   const LogHandler* getLogHandler(){
@@ -86,6 +89,7 @@ struct eEvent{
   
 private:
   const LogHandler* mLogHandler;
+  Int64 mKey;
   ptime mArrivalTime;
   std::string mJSON;
   EventType mEventType;
@@ -101,17 +105,20 @@ struct eBulk {
 
   std::vector<const LogHandler*> mLogHandlers;
 
-  void push(const ptime arrivaltime, const std::string json){
-    push(nullptr, arrivaltime, json);
+  void push(const Int64 key, const ptime arrivaltime, const std::string json){
+    push(nullptr, key, arrivaltime, json);
   }
 
-  void push(const LogHandler* lh, const ptime arrivaltime, const std::string json){
-    push(lh, arrivaltime, json, eEvent::EventType::EventNA, eEvent::AssetType::AssetNA);
+  void push(const LogHandler* lh, const Int64 key, const ptime arrivaltime, const std::string json){
+    push(lh, key, arrivaltime, json, eEvent::EventType::EventNA, eEvent::AssetType::AssetNA);
   }
 
-  void push(const LogHandler* lh, const ptime arrivaltime, const
+  void push(const LogHandler* lh, const Int64 key, const ptime arrivaltime, const
   std::string json, const eEvent::EventType eventType, const eEvent::AssetType assetType){
-    eEvent e(lh, arrivaltime, json, eventType, assetType);
+    add(eEvent(lh, key, arrivaltime, json, eventType, assetType));
+  }
+
+  void add(eEvent e){
     mEvents.push_back(e);
     mJSONLength += e.getJSON().length();
     mArrivalTimes.push_back(e.getArrivalTime());
@@ -131,7 +138,9 @@ struct eBulk {
     for(auto e : mEvents){
       out += e.getJSON();
     }
-    out += "\n";
+    if (!out.empty()) {
+      out += "\n";
+    }
     return out;
   }
 
@@ -204,47 +213,67 @@ struct ParsingResponse{
   std::string errorMsg;
 };
 
-class TimedRestBatcher : public Batcher {
+/*
+ * Sends bulks to OpenSearch over several lanes, each with one request in flight. An event takes
+ * the lane of its document (eEvent::getKey), so the events of one document reach OpenSearch in
+ * the order addData received them. A lane sends once it holds bulkSize bytes, or bulks have
+ * waited timeToWait ms, and puts about bulkSize bytes in a request.
+ */
+class TimedRestBatcher {
 public:
-  TimedRestBatcher(const HttpClientConfig elastic_client_config, int time_to_wait_before_inserting, int bulk_size);
+  TimedRestBatcher(const HttpClientConfig elastic_client_config, int time_to_wait_before_inserting,
+                   int bulk_size, int lanes);
 
+  void start();
   void addData(eBulk data);
-  
+  // Sends what was added, then stops the lanes.
   void shutdown();
-  
+  void waitToFinish();
+
   virtual ~TimedRestBatcher();
 
 protected:
-  bool mElasticConnetionFailed;
+  std::atomic<bool> mElasticConnetionFailed;
   ptime mTimeElasticConnectionFailed;
-  Uint32 mCurrentQueueSize;
+  std::atomic<Uint32> mCurrentQueueSize;
 
-  ParsingResponse httpPostRequest(std::string requestUrl, std::string json);
-  ParsingResponse httpDeleteRequest(std::string requestUrl);
+  ParsingResponse httpPostRequest(int lane, std::string requestUrl, std::string json);
 
-  virtual void process(std::vector<eBulk>* data) = 0;
+  // Called on the lane's own thread with the lane's next bulks.
+  virtual void process(int lane, std::vector<eBulk>* data) = 0;
 
   virtual ParsingResponse parseResponse(std::string response) = 0;
 
+  int getLanes() const {
+    return static_cast<int>(mLanes.size());
+  }
+
+  bool elasticFailing(ptime& since) {
+    boost::lock_guard<boost::mutex> guard(mFailureLock);
+    since = mTimeElasticConnectionFailed;
+    return mElasticConnetionFailed;
+  }
+
 private:
-  ConcurrentQueue<eBulk> mQueue;
-  std::vector<eBulk>* mToProcess;
-  int mToProcessLength;
-  boost::mutex mLock;
-  boost::mutex mSendLock;
-  bool mShutdown;
-  HttpClient mHttpClient;
-  int mToProcessEvents;
-
-  virtual void run();
-  virtual void processBatch();
-
-  enum HttpVerb{
-    POST,
-    DELETE
+  struct Lane {
+    boost::mutex mLock;
+    boost::condition_variable mChanged;
+    std::deque<std::pair<ptime, eBulk>> mPending;
+    Uint32 mBytes = 0;
+    boost::thread mThread;
+    HttpClient mHttpClient;
+    explicit Lane(const HttpClientConfig& config) : mHttpClient(config) {
+    }
   };
 
-  ParsingResponse handleHttpRequestWithRetry(HttpVerb verb, std::string requestUrl, std::string json);
+  const int mTimeToWait;
+  const Uint32 mBatchSize;
+  std::vector<Lane*> mLanes;
+  std::atomic<bool> mShutdown;
+  boost::mutex mFailureLock;
 
+  void enqueue(int lane, eBulk bulk);
+  void runLane(int lane);
+  ParsingResponse handleHttpRequestWithRetry(int lane, std::string requestUrl, std::string json);
 };
 #endif //TIMEDRESTBATCHER_H

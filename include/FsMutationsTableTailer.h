@@ -25,8 +25,8 @@
 
 class FsMutationsTableTailer : public RCTableTailer<FsMutationRow> {
 public:
-  FsMutationsTableTailer(Ndb* ndb, Ndb* ndbRecovery, const int
-  poll_maxTimeToWait, const Barrier barrier);
+  FsMutationsTableTailer(Ndb* ndb, const int poll_maxTimeToWait, const Barrier barrier,
+                         CatchUpConf catchUp);
   FsMutationRow consume();
   virtual ~FsMutationsTableTailer();
 

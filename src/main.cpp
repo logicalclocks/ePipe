@@ -43,6 +43,9 @@ int main(int argc, char** argv) {
     std::string elastic_index = "projects";
     int elastic_batch_size = 5000;
     int elastic_issue_time = 5000;
+    int elastic_concurrency = 4;
+    int max_pending_events = 100000;
+    int eventbuffer_max_mb = 128;
 
     int lru_cap = DEFAULT_MAX_CAPACITY;
     bool recovery = true;
@@ -109,6 +112,15 @@ int main(int argc, char** argv) {
         ("ewait_time",
          po::value<int>(&elastic_issue_time)->default_value(elastic_issue_time),
          "time to wait in miliseconds before issuing a bulk request to Elasticsearch if the batch size wasn't reached")
+        ("elastic_concurrency",
+         po::value<int>(&elastic_concurrency)->default_value(elastic_concurrency),
+         "bulk requests to OpenSearch in flight at once; the requests for one document stay in order")
+        ("max_pending_events",
+         po::value<int>(&max_pending_events)->default_value(max_pending_events),
+         "log rows held in memory at most; the rest wait in their log table until there is room")
+        ("eventbuffer_max_mb",
+         po::value<int>(&eventbuffer_max_mb)->default_value(eventbuffer_max_mb),
+         "cap in MB on each RonDB event buffer; past it events are read from the log table instead")
         ("lru_cap", po::value<int>(&lru_cap)->default_value(lru_cap), "LRU Cache max capacity")
         ("recovery", po::value<bool>(&recovery)->default_value(recovery),
          "enable or disable startup recovery")
@@ -232,7 +244,8 @@ int main(int argc, char** argv) {
                                        elastic_batch_size, elastic_issue_time,
                                        lru_cap,
                                        recovery, stats, barrier,
-                                       hiveCleaner, metricsServer);
+                                       hiveCleaner, metricsServer, elastic_concurrency,
+                                       max_pending_events, eventbuffer_max_mb);
       notifer->start();
     }
     return EXIT_SUCCESS;

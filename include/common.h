@@ -51,7 +51,6 @@ typedef std::vector<Int64> LVec;
 
 //Constansts
 
-#define RETRIES 5
 #define DELAY_BETWEEN_RETRIES 3
 #define VERBOSE 0
 #define WAIT_UNTIL_READY 30

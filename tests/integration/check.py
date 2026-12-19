@@ -75,5 +75,32 @@ def fallback(ops):
     return expect(inode_doc(ops, 6, project_id=119, dataset_id=4), "dataset resolved to its project through inode_idx")
 
 
+FILES = range(1000, 1300)
+
+
+def backlog(ops):
+    expected = {i: ["update", "update", "delete"] if i % 10 == 0 else ["update", "update", "update"] for i in FILES}
+    wrong = [i for i in FILES if actions(ops, i) != expected[i]]
+    return all([
+        expect(not wrong, "each change of 300 files indexed once and in order" +
+               (": %s got %s" % (wrong[0], actions(ops, wrong[0])) if wrong else "")),
+        expect(all(inode_doc(ops, i, size=i, dataset_id=4) for i in FILES if i % 10 != 0), "documents carry the files' sizes"),
+    ])
+
+
+def lost(ops):
+    expected = {i: 67 if i < 1150 else 1 if i < 1200 else 0 for i in FILES}
+    counts = {i: actions(ops, i).count("update") for i in FILES}
+    wrong = [i for i in FILES if counts[i] != expected[i]]
+    return expect(not wrong, "each of 10,100 changes to 200 files indexed once, none lost" +
+                  (": %s got %s" % (wrong[0], counts[wrong[0]]) if wrong else ""))
+
+
+def restart(ops):
+    return expect(all(inode_doc(ops, i, size=i, timestamp=200) for i in (1001, 1002)),
+                  "updates before the failure and after RonDB came back indexed")
+
+
 ops = operations(sys.argv[2])
-sys.exit(0 if {"fs": fs, "reindex": reindex, "fallback": fallback}[sys.argv[1]](ops) else 1)
+sys.exit(0 if {"fs": fs, "reindex": reindex, "fallback": fallback, "backlog": backlog, "lost": lost,
+               "restart": restart}[sys.argv[1]](ops) else 1)

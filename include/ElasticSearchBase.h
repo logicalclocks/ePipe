@@ -28,7 +28,7 @@ class ElasticSearchBase : public TimedRestBatcher, public
     MetricsProvider {
 public:
   ElasticSearchBase(const HttpClientConfig elastic_client_config, int
-  time_to_wait_before_inserting, int bulk_size, const bool statsEnabled,
+  time_to_wait_before_inserting, int bulk_size, int lanes, const bool statsEnabled,
   MovingCountersSet* const metricsCounters);
   
   virtual ~ElasticSearchBase();
@@ -42,6 +42,8 @@ protected:
 
   const bool mStats;
   MovingCountersSet* const mCounters;
+  // The lanes and the metrics server share mCounters.
+  boost::mutex mCountersLock;
   const std::string DEFAULT_TYPE;
 };
 #endif //EPIPE_ELASTICSEARCHBASE_H

@@ -37,6 +37,33 @@ For an event in a dataset that is not indexed, ePipe deletes the document with t
 
 `reindex = true` rebuilds the same documents: every project, and each indexed dataset whose directory has metadata enabled, with its files.
 
+Delivery
+========
+
+`hdfs_metadata_log` and `ops_log` are ePipe's queue: a row stays until the bulk request with its document has succeeded, then ePipe deletes it. Events from RonDB are a fast path to those rows. Whenever events may have been missed, or there is no room for them, ePipe reads the log table instead, from its `logical_time` (or `id`) index, then follows events again. It does so:
+
+| When | Why |
+|------|-----|
+| at start, with `recovery = true` | rows written while ePipe was down |
+| RonDB reports an epoch as inconsistent, or a data node failed | events may be lost |
+| ePipe's event buffer passes `eventbuffer_max_mb` | RonDB drops events; ePipe subscribes again on a new event buffer |
+| RonDB failed as a whole | ePipe waits, reconnects and subscribes again |
+| `max_pending_events` rows are already in the pipeline | memory stays bounded; the rest wait in the table |
+
+The hand-over between the table and events is cut at a global checkpoint (GCI): rows of earlier GCIs come from the table, events of later ones are held and passed on after it, so a file's changes reach OpenSearch in the order HopsFS logged them. Delivery is at least once: a change whose document was sent but whose log row was not yet deleted when ePipe stopped is sent again.
+
+`elastic_concurrency` bulk requests are in flight at once. A document's events always take the same request lane, so its requests go one after another.
+
+While RonDB is unavailable, reads, log deletions and subscriptions wait and retry; while OpenSearch is, bulk requests do.
+
+| Setting | Default | |
+|---------|---------|--|
+| `elastic_batch` | 5000 | bytes of JSON per bulk request |
+| `ewait_time` | 5000 | ms a lane waits for `elastic_batch` bytes before it sends |
+| `elastic_concurrency` | 4 | bulk requests in flight |
+| `max_pending_events` | 100000 | log rows held in memory |
+| `eventbuffer_max_mb` | 128 | MB of RonDB event buffer per tailed table |
+
 How To build
 ============
 

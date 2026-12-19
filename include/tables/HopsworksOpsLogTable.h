@@ -98,6 +98,10 @@ public:
       out << "HopsworksLog (ops_log) Key (id=" << mPK << ")";
       return out.str();
     }
+
+    std::string getPKStr() const override {
+      return std::to_string(mPK);
+    }
   };
 
   HopsworksOpsLogTable() : DBWatchTable("ops_log") {
@@ -150,6 +154,11 @@ public:
 
   LogHandler* getLogRemovalHandler(HopsworksOpRow row) override {
     return new HopsworksLogHandler(row.mId);
+  }
+
+protected:
+  Int64 getIndexKey(const HopsworksOpRow& row) override {
+    return row.mId;
   }
 
 private:

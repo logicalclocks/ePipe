@@ -27,17 +27,18 @@
 
 class ProjectsElasticSearch : public ElasticSearchBase{
 public:
+  // One lane per connection pair: a lane deletes the log rows of its requests through its own.
   ProjectsElasticSearch(const HttpClientConfig elastic_client_config, int time_to_wait_before_inserting,
-          int bulk_size, const bool stats, MConn conn);
+          int bulk_size, const bool stats, std::vector<MConn> conns);
           
   virtual ~ProjectsElasticSearch();
 private:
   std::string mElasticBulkAddr;
-  MConn mConn;
+  std::vector<MConn> mConns;
 
-  virtual void process(std::vector<eBulk>* bulks);
+  virtual void process(int lane, std::vector<eBulk>* bulks);
 
-  bool bulkRequest(eEvent& event);
+  bool bulkRequest(int lane, eEvent& event);
 };
 
 #endif /* PROJECTSELASTICSEARCH_H */

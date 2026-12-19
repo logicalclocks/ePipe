@@ -19,8 +19,8 @@
 
 #include "HopsworksOpsLogTailer.h"
 
-HopsworksOpsLogTailer::HopsworksOpsLogTailer(Ndb *ndb, Ndb *ndbRecovery, const int poll_maxTimeToWait, const Barrier barrier, ProjectsElasticSearch *elastic, const int lru_cap, const std::string search_index)
-    : TableTailer(ndb, ndbRecovery, new HopsworksOpsLogTable(), poll_maxTimeToWait, barrier),
+HopsworksOpsLogTailer::HopsworksOpsLogTailer(Ndb *ndb, const int poll_maxTimeToWait, const Barrier barrier, CatchUpConf catchUp, ProjectsElasticSearch *elastic, const int lru_cap, const std::string search_index)
+    : TableTailer(ndb, new HopsworksOpsLogTable(), poll_maxTimeToWait, barrier, catchUp),
       mElasticSearch(elastic), mProjectTable(lru_cap), mDatasetTable(lru_cap), mSearchIndex(search_index){
 }
 
@@ -37,6 +37,10 @@ void HopsworksOpsLogTailer::handleEvent(NdbDictionary::Event::TableEvent eventTy
   case Project:
     handleProject(arrivalTime, bulk, row);
     break;
+  default:
+    LOG_ERROR("Unknown ops_log entry " << row.to_string());
+    // Its log row goes, or every catch-up would read it again.
+    bulk.push(mHopsworksLogTable.getLogRemovalHandler(row), row.mInodeId, arrivalTime, "");
   }
   bulk.mEndProcessing = Utils::getCurrentTime();
   mElasticSearch->addData(bulk);
@@ -45,7 +49,9 @@ void HopsworksOpsLogTailer::handleEvent(NdbDictionary::Event::TableEvent eventTy
 void HopsworksOpsLogTailer::handleDataset(ptime arrivalTime, eBulk &bulk, HopsworksOpRow logEvent){
   std::string json;
   eEvent::EventType eventType;
+  Int64 docId = logEvent.mDatasetINodeId;
   if (logEvent.mOpType == HopsworksDelete){
+    docId = logEvent.mInodeId;
     json = DatasetRow::to_delete_json(mSearchIndex, logEvent.mInodeId);
     eventType = eEvent::EventType::DeleteEvent;
     DatasetProjectSCache::getInstance().removeDatasetByInodeId(logEvent.mInodeId);
@@ -63,7 +69,7 @@ void HopsworksOpsLogTailer::handleDataset(ptime arrivalTime, eBulk &bulk, Hopswo
       eventType = eEvent::EventType::DeleteEvent;
     }
   }
-  bulk.push(mHopsworksLogTable.getLogRemovalHandler(logEvent), arrivalTime, json, eventType, eEvent::AssetType::Dataset);
+  bulk.push(mHopsworksLogTable.getLogRemovalHandler(logEvent), docId, arrivalTime, json, eventType, eEvent::AssetType::Dataset);
 }
 
 void HopsworksOpsLogTailer::handleProject(ptime arrivalTime, eBulk &bulk, HopsworksOpRow logEvent){
@@ -83,7 +89,7 @@ void HopsworksOpsLogTailer::handleProject(ptime arrivalTime, eBulk &bulk, Hopswo
       eventType = eEvent::EventType::DeleteEvent;
     }
   }
-  bulk.push(mHopsworksLogTable.getLogRemovalHandler(logEvent), arrivalTime, json, eventType, eEvent::AssetType::Project);
+  bulk.push(mHopsworksLogTable.getLogRemovalHandler(logEvent), logEvent.mInodeId, arrivalTime, json, eventType, eEvent::AssetType::Project);
 }
 
 HopsworksOpsLogTailer::~HopsworksOpsLogTailer(){

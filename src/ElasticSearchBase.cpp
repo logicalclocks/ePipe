@@ -18,12 +18,13 @@
  */
 
 #include "ElasticSearchBase.h"
+#include "Admission.h"
 
 ElasticSearchBase::ElasticSearchBase(const HttpClientConfig
-elastic_client_config, int time_to_wait_before_inserting, int bulk_size,
+elastic_client_config, int time_to_wait_before_inserting, int bulk_size, int lanes,
 const bool statsEnabled, MovingCountersSet* const
 metricsCounters) : TimedRestBatcher(elastic_client_config,
-    time_to_wait_before_inserting, bulk_size),  mStats
+    time_to_wait_before_inserting, bulk_size, lanes),  mStats
     (statsEnabled), mCounters(metricsCounters), DEFAULT_TYPE("_doc") {
 }
 
@@ -108,6 +109,16 @@ ElasticSearchBase::~ElasticSearchBase() {
 }
 
 std::string ElasticSearchBase::getMetrics(){
-  return mCounters->getMetrics(mCurrentQueueSize,
-      mElasticConnetionFailed, mTimeElasticConnectionFailed);
+  ptime failedSince;
+  bool failing = elasticFailing(failedSince);
+  std::stringstream out;
+  for (auto log : {std::make_pair(LogType::FSLOG, "hdfs_metadata_log"), std::make_pair(LogType::HOPSWORKSLOG, "ops_log")}) {
+    Admission* admission = Admission::of(log.first);
+    if (admission != nullptr) {
+      out << "epipe_fs_pending_log_rows{log=\"" << log.second << "\"} " << admission->admitted() << std::endl;
+    }
+  }
+  boost::lock_guard<boost::mutex> guard(mCountersLock);
+  out << mCounters->getMetrics(mCurrentQueueSize, failing, failedSince);
+  return out.str();
 }

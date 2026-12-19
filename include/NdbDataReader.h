@@ -90,11 +90,21 @@ void NdbDataReader<Data, Conn>::run() {
     eBulk bulk;
     bulk.mProcessingIndex = batch.mIndex;
     if (!batch.mDataBatch->empty()) {
-      bulk.mStartProcessing = getCurrentTime();
-
-      processAddedandDeleted(batch.mDataBatch, bulk);
-
-      bulk.mEndProcessing = getCurrentTime();
+      withNdbRetry("Reader-" + std::to_string(mReaderId), [&]() {
+        eBulk attempt;
+        attempt.mProcessingIndex = batch.mIndex;
+        attempt.mStartProcessing = getCurrentTime();
+        try {
+          processAddedandDeleted(batch.mDataBatch, attempt);
+        } catch (...) {
+          for (const LogHandler* handler : attempt.mLogHandlers) {
+            delete handler;
+          }
+          throw;
+        }
+        attempt.mEndProcessing = getCurrentTime();
+        bulk = attempt;
+      });
 
       bulk.sortArrivalTimes();
 

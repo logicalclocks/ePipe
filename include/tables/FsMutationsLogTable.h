@@ -227,6 +227,12 @@ public:
       << ", ds=" << mPK.mDatasetINodeId << ", time=" << mPK.mLogicalTime << ")";
       return out.str();
     }
+
+    std::string getPKStr() const override {
+      std::stringstream stream;
+      stream << mPK.mDatasetINodeId << "-" << mPK.mInodeId << "-" << mPK.mLogicalTime;
+      return stream.str();
+    }
   };
 
   FsMutationsLogTable() : DBWatchTable("hdfs_metadata_log") {
@@ -241,6 +247,8 @@ public:
     addColumn("inode_parent_id");
     addColumn("inode_name");
     addWatchEvent(NdbDictionary::Event::TE_INSERT);
+    // HopsFS counts logical_time per inode: in this order the rows of a file come as it wrote them.
+    addRecoveryIndex("logical_time");
   }
 
   FsMutationRow getRow(NdbRecAttr* value[]) {
@@ -291,6 +299,12 @@ public:
   LogHandler* getLogRemovalHandler(FsMutationRow row) override {
     return new FSLogHandler(row.getPK());
   }
+
+protected:
+  Int64 getIndexKey(const FsMutationRow& row) override {
+    return row.mLogicalTime;
+  }
+
 private:
 
   void removeLogsOneTransaction(Ndb* connection, std::vector<const LogHandler*>& logrh) {

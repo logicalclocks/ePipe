@@ -26,14 +26,17 @@ Notifier::Notifier(const char* connection_string, const char* database_name,
         const std::string elastic_search_index,
         const int elastic_batch_size, const int elastic_issue_time,
         const int lru_cap, const bool recovery,
-        const bool stats, Barrier barrier, const bool hiveCleaner, const std::string metricsServer)
+        const bool stats, Barrier barrier, const bool hiveCleaner, const std::string metricsServer,
+        const int elastic_concurrency, const int max_pending_events, const int eventbuffer_max_mb)
 : ClusterConnectionBase(connection_string, database_name, meta_database_name, hive_meta_database_name), 
     mMutationsTU(mutations_tu),
     mPollMaxTimeToWait(poll_maxTimeToWait),  mElasticClientConfig(elastic_client_config), mHopsworksEnabled(hopsworks),
     mElasticSearchIndex(elastic_search_index),
     mElasticBatchsize(elastic_batch_size), mElasticIssueTime(elastic_issue_time),
     mLRUCap(lru_cap),
-    mRecovery(recovery), mStats(stats), mBarrier(barrier), mHiveCleaner(hiveCleaner), mMetricsServer(metricsServer) {
+    mRecovery(recovery), mStats(stats), mBarrier(barrier), mHiveCleaner(hiveCleaner), mMetricsServer(metricsServer),
+    mElasticConcurrency(std::max(1, elastic_concurrency)), mMaxPendingEvents(std::max(1, max_pending_events)),
+    mEventBufferMaxMB(eventbuffer_max_mb) {
   setup();
 }
 
@@ -104,22 +107,24 @@ void Notifier::start() {
 
 void Notifier::setup() {
   if (mMutationsTU.isEnabled() || mHopsworksEnabled) {
-    MConn ndb_connections_elastic;
-    ndb_connections_elastic.hopsworksConnection = create_ndb_connection(mMetaDatabaseName);
-    ndb_connections_elastic.hopsConnection = create_ndb_connection(mDatabaseName);
-
+    std::vector<MConn> lanes;
+    for (int i = 0; i < mElasticConcurrency; i++) {
+      MConn lane;
+      lane.hopsworksConnection = create_ndb_connection(mMetaDatabaseName);
+      lane.hopsConnection = create_ndb_connection(mDatabaseName);
+      lanes.push_back(lane);
+    }
     mProjectsElasticSearch = new ProjectsElasticSearch(mElasticClientConfig,
-            mElasticIssueTime, mElasticBatchsize, mStats, ndb_connections_elastic);
+            mElasticIssueTime, mElasticBatchsize, mStats, lanes);
   }
 
 
   if (mMutationsTU.isEnabled()) {
-    Ndb* mutations_tailer_connection = create_ndb_connection(mDatabaseName);
-    Ndb* mutations_tailer_recovery_connection = mRecovery ?
-        create_ndb_connection(mDatabaseName) : nullptr;
-
-    mFsMutationsTableTailer = new FsMutationsTableTailer(mutations_tailer_connection,
-        mutations_tailer_recovery_connection, mPollMaxTimeToWait, mBarrier);
+    Admission* admission = new Admission(mMaxPendingEvents);
+    Admission::registerFor(LogType::FSLOG, admission);
+    mFsMutationsTableTailer = new FsMutationsTableTailer(create_event_ndb_connection(mDatabaseName),
+        mPollMaxTimeToWait, mBarrier, CatchUpConf{create_ndb_connection(mDatabaseName), admission, mRecovery,
+        static_cast<size_t>(mMaxPendingEvents / 2), [this]() { return create_event_ndb_connection(mDatabaseName); }});
 
     MConn* mutations_connections = new MConn[mMutationsTU.mNumReaders];
     for (int i = 0; i < mMutationsTU.mNumReaders; i++) {
@@ -134,48 +139,50 @@ void Notifier::setup() {
   }
 
   if (mHopsworksEnabled) {
-    Ndb* ops_log_tailer_connection = create_ndb_connection(mMetaDatabaseName);
-    Ndb* ops_log_tailer_recovery_connection = mRecovery ? create_ndb_connection
-        (mMetaDatabaseName) : nullptr;
-    mhopsworksOpsLogTailer = new HopsworksOpsLogTailer(ops_log_tailer_connection,
-        ops_log_tailer_recovery_connection, mPollMaxTimeToWait, mBarrier,
-            mProjectsElasticSearch, mLRUCap, mElasticSearchIndex);
+    // ops_log has a row per project or dataset change: a fraction of the room is plenty.
+    int capacity = std::max(1000, mMaxPendingEvents / 10);
+    Admission* admission = new Admission(capacity);
+    Admission::registerFor(LogType::HOPSWORKSLOG, admission);
+    mhopsworksOpsLogTailer = new HopsworksOpsLogTailer(create_event_ndb_connection(mMetaDatabaseName),
+        mPollMaxTimeToWait, mBarrier, CatchUpConf{create_ndb_connection(mMetaDatabaseName), admission, mRecovery,
+        static_cast<size_t>(capacity / 2), [this]() { return create_event_ndb_connection(mMetaDatabaseName); }},
+        mProjectsElasticSearch, mLRUCap, mElasticSearchIndex);
   }
 
   if(mHiveCleaner) {
-    Ndb *tbls_tailer_connection = create_ndb_connection(mHiveMetaDatabaseName);
+    Ndb *tbls_tailer_connection = create_event_ndb_connection(mHiveMetaDatabaseName);
     mTblsTailer = new TBLSTailer(tbls_tailer_connection, mPollMaxTimeToWait,
         mBarrier);
 
-    Ndb *sds_tailer_connection = create_ndb_connection(mHiveMetaDatabaseName);
+    Ndb *sds_tailer_connection = create_event_ndb_connection(mHiveMetaDatabaseName);
     mSDSTailer = new SDSTailer(sds_tailer_connection, mPollMaxTimeToWait,
         mBarrier);
 
-    Ndb *ischema_tailer_connection = create_ndb_connection(mHiveMetaDatabaseName);
+    Ndb *ischema_tailer_connection = create_event_ndb_connection(mHiveMetaDatabaseName);
     mISCHEMATailer = new ISCHEMATailer(ischema_tailer_connection, mPollMaxTimeToWait,
         mBarrier);
 
-    Ndb *dbs_tailer_connection = create_ndb_connection(mHiveMetaDatabaseName);
+    Ndb *dbs_tailer_connection = create_event_ndb_connection(mHiveMetaDatabaseName);
     mDBSTailer = new DBSTailer(dbs_tailer_connection, mPollMaxTimeToWait,
         mBarrier);
 
-    Ndb *serdes_tailer_connection = create_ndb_connection(mHiveMetaDatabaseName);
+    Ndb *serdes_tailer_connection = create_event_ndb_connection(mHiveMetaDatabaseName);
     mSERDESTailer = new SERDESTailer(serdes_tailer_connection, mPollMaxTimeToWait,
         mBarrier);
 
-    Ndb *cds_tailer_connection = create_ndb_connection(mHiveMetaDatabaseName);
+    Ndb *cds_tailer_connection = create_event_ndb_connection(mHiveMetaDatabaseName);
     mCDSTailer = new CDSTailer(cds_tailer_connection, mPollMaxTimeToWait,
         mBarrier);
 
-    Ndb *part_tailer_connection = create_ndb_connection(mHiveMetaDatabaseName);
+    Ndb *part_tailer_connection = create_event_ndb_connection(mHiveMetaDatabaseName);
     mPARTTailer = new PARTTailer(part_tailer_connection, mPollMaxTimeToWait,
                                mBarrier);
 
-    Ndb *skl_tailer_connection = create_ndb_connection(mHiveMetaDatabaseName);
+    Ndb *skl_tailer_connection = create_event_ndb_connection(mHiveMetaDatabaseName);
     mSkewedLocTailer = new SkewedLocTailer(skl_tailer_connection,
         mPollMaxTimeToWait, mBarrier);
 
-    Ndb *skv_tailer_connection = create_ndb_connection(mHiveMetaDatabaseName);
+    Ndb *skv_tailer_connection = create_event_ndb_connection(mHiveMetaDatabaseName);
     mSkewedValuesTailer = new SkewedValuesTailer(skv_tailer_connection,
         mPollMaxTimeToWait, mBarrier);
   }
@@ -193,15 +200,22 @@ void Notifier::setup() {
   mConnectionChecker = boost::thread(&Notifier::connectionCheck, this);
 }
 
+Ndb* Notifier::create_event_ndb_connection(const char* database) {
+  Ndb* ndb = create_ndb_connection(database);
+  ndb->set_eventbuf_max_alloc(static_cast<Uint64>(mEventBufferMaxMB) * 1024 * 1024);
+  return ndb;
+}
+
 void Notifier::connectionCheck(){
   NdbDictionary::Dictionary *myDict = mTestConnection->getDictionary();
   NdbDictionary::Dictionary::List myList;
   while (true) {
+    // Only reports: the tailers resubscribe and the readers and lanes retry while RonDB is away.
     if(myDict->listIndexes(myList, "hdfs_metadata_log")){
-      LOG_INFO("RonDB connection checker - failed to connect");
-      LOG_NDB_API_FATAL("hdfs_metadata_log", myDict->getNdbError());
+      LOG_WARN("RonDB connection checker - failed: " << myDict->getNdbError().message);
+    } else {
+      LOG_INFO("RonDB connection checker - success");
     }
-    LOG_INFO("RonDB connection checker - success");
     boost::this_thread::sleep(boost::posix_time::milliseconds(mPollMaxTimeToWait * 20));
   }
 }

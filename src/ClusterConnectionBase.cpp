@@ -19,6 +19,9 @@
 
 #include "ClusterConnectionBase.h"
 
+// Defined by libndbclient; RonDB's mysqld sets it too (storage/ndb/plugin/ha_ndbcluster_connection.cc).
+extern int global_flag_skip_waiting_for_clean_cache;
+
 ClusterConnectionBase::ClusterConnectionBase(const char* connection_string,
         const char* database_name, const char* meta_database_name, const char* hive_meta_database_name)
 : mDatabaseName(database_name), mMetaDatabaseName(meta_database_name),
@@ -42,16 +45,22 @@ Ndb_cluster_connection* ClusterConnectionBase::connect_to_cluster(const char *co
     LOG_FATAL("Failed to intialize NDB.\n\n");
   }
 
+  // After every data node is lost, libndbclient reconnects only once no Ndb object holds a cached
+  // table definition, and ePipe's idle readers and lanes hold theirs for good. Table definitions
+  // survive a system restart; if tables were created anew, the first operation on a stale one
+  // fails with a schema error and ePipe exits to start over.
+  global_flag_skip_waiting_for_clean_cache = 1;
   c = new Ndb_cluster_connection(connection_string);
 
   c->set_name("ePipe");
   
-  if (c->connect(RETRIES, DELAY_BETWEEN_RETRIES, VERBOSE)) {
+  // Waits for RonDB however long it takes to come up: ePipe has nothing to do without it.
+  if (c->connect(-1, DELAY_BETWEEN_RETRIES, VERBOSE)) {
     LOG_FATAL("Unable to connect to cluster.\n\n");
   }
 
-  if (c->wait_until_ready(WAIT_UNTIL_READY, WAIT_UNTIL_READY) < 0) {
-     LOG_FATAL("Cluster was not ready.\n\n");
+  while (c->wait_until_ready(WAIT_UNTIL_READY, WAIT_UNTIL_READY) < 0) {
+    LOG_WARN("Waiting for a RonDB data node to be ready");
   }
   
   LOG_INFO("Succefully connected to NDB cluster with NodeId " << c->node_id());

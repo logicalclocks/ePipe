@@ -47,7 +47,8 @@ public:
           const std::string elastic_search_index,
           const int elastic_batch_size, const int elastic_issue_time,
           const int lru_cap, const bool recovery, const bool stats,
-          Barrier barrier, const bool hiveCleaner, const std::string metricsServer);
+          Barrier barrier, const bool hiveCleaner, const std::string metricsServer,
+          const int elastic_concurrency, const int max_pending_events, const int eventbuffer_max_mb);
   void start();
   virtual ~Notifier();
 
@@ -67,6 +68,9 @@ private:
   const Barrier mBarrier;
   const bool mHiveCleaner;
   const std::string mMetricsServer;
+  const int mElasticConcurrency;
+  const int mMaxPendingEvents;
+  const int mEventBufferMaxMB;
 
   ProjectsElasticSearch* mProjectsElasticSearch;
 
@@ -89,6 +93,9 @@ private:
   HttpServer* mHttpServer;
   MetricsProviders* mMetricsProviders;
   void setup();
+  // An Ndb for a tailer, with its event buffer capped: past the cap RonDB reports lost events,
+  // which a catch-up recovers, instead of growing the process without bound.
+  Ndb* create_event_ndb_connection(const char* database);
 
   Ndb * mTestConnection;
   boost::thread mConnectionChecker;

@@ -53,6 +53,13 @@ elastic_addr = 127.0.0.1:9200
 index = projects
 elastic_batch = 5000
 ewait_time = 5000
+# bulk requests in flight; a document's requests stay in order
+elastic_concurrency = 4
+
+# log rows held in memory at most; the rest wait in their log table
+max_pending_events = 100000
+# cap in MB on each RonDB event buffer; past it events are read from the log table instead
+eventbuffer_max_mb = 128
 
 ssl_enabled = false
 ca_path =

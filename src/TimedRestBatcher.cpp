@@ -19,135 +19,148 @@
 
 #include "TimedRestBatcher.h"
 
-TimedRestBatcher::TimedRestBatcher(const HttpClientConfig elastic_client_config, int time_to_wait_before_inserting, int bulk_size)
-    : Batcher(time_to_wait_before_inserting, bulk_size), mToProcessLength(0), mHttpClient(elastic_client_config){
-  mToProcess = new std::vector<eBulk>();
-  mShutdown = false;
-  mElasticConnetionFailed = false;
-  mCurrentQueueSize = 0;
-  mToProcessEvents = 0;
+TimedRestBatcher::TimedRestBatcher(const HttpClientConfig elastic_client_config, int time_to_wait_before_inserting,
+    int bulk_size, int lanes)
+    : mElasticConnetionFailed(false), mCurrentQueueSize(0), mTimeToWait(time_to_wait_before_inserting),
+      mBatchSize(static_cast<Uint32>(bulk_size)), mShutdown(false) {
+  for (int i = 0; i < std::max(1, lanes); i++) {
+    mLanes.push_back(new Lane(elastic_client_config));
+  }
+}
+
+void TimedRestBatcher::start() {
+  for (int i = 0; i < getLanes(); i++) {
+    mLanes[i]->mThread = boost::thread(&TimedRestBatcher::runLane, this, i);
+  }
+}
+
+void TimedRestBatcher::waitToFinish() {
+  for (Lane* lane : mLanes) {
+    if (lane->mThread.joinable()) {
+      lane->mThread.join();
+    }
+  }
+}
+
+void TimedRestBatcher::shutdown() {
+  LOG_INFO("Shutting down timed rest batcher...");
+  mShutdown = true;
+  for (Lane* lane : mLanes) {
+    boost::lock_guard<boost::mutex> guard(lane->mLock);
+    lane->mChanged.notify_all();
+  }
 }
 
 void TimedRestBatcher::addData(eBulk data) {
-  LOG_DEBUG("Add Bulk JSON:" << std::endl << data.batchJSON() << std::endl);
-  if(!data.mEvents.empty()){
-    mQueue.push(data);
-    mCurrentQueueSize += data.mEvents.size();
-  }else{
+  if (data.mEvents.empty()) {
     LOG_DEBUG("Skip empty bulk: " << data.toString());
+    return;
+  }
+  mCurrentQueueSize += data.mEvents.size();
+  if (getLanes() == 1) {
+    enqueue(0, std::move(data));
+    return;
+  }
+  std::vector<eBulk> byLane(getLanes());
+  for (eEvent& event : data.mEvents) {
+    byLane[static_cast<Uint64>(event.getKey()) % getLanes()].add(event);
+  }
+  for (int i = 0; i < getLanes(); i++) {
+    if (byLane[i].mEvents.empty()) {
+      continue;
+    }
+    byLane[i].mProcessingIndex = data.mProcessingIndex;
+    byLane[i].mStartProcessing = data.mStartProcessing;
+    byLane[i].mEndProcessing = data.mEndProcessing;
+    byLane[i].sortArrivalTimes();
+    enqueue(i, std::move(byLane[i]));
   }
 }
 
-void TimedRestBatcher::shutdown(){
-  LOG_INFO("Shutting down timed rest batcher...");
-  mShutdown = true;
+void TimedRestBatcher::enqueue(int index, eBulk bulk) {
+  Lane* lane = mLanes[index];
+  boost::lock_guard<boost::mutex> guard(lane->mLock);
+  lane->mBytes += bulk.mJSONLength;
+  lane->mPending.emplace_back(Utils::getCurrentTime(), std::move(bulk));
+  lane->mChanged.notify_one();
 }
 
-void TimedRestBatcher::run() {
+void TimedRestBatcher::runLane(int index) {
+  Lane* lane = mLanes[index];
   while (true) {
-    if(mShutdown && mQueue.empty()){
-      LOG_INFO("Shutdown timed rest batcher.");
-      Batcher::shutdown();
-      break;
+    std::vector<eBulk>* data = new std::vector<eBulk>();
+    Uint32 events = 0;
+    {
+      boost::unique_lock<boost::mutex> lock(lane->mLock);
+      while (true) {
+        if (lane->mPending.empty()) {
+          if (mShutdown) {
+            LOG_INFO("Shutdown lane " << index << " of the timed rest batcher.");
+            delete data;
+            return;
+          }
+          lane->mChanged.wait_for(lock, boost::chrono::milliseconds(500));
+          continue;
+        }
+        int waited = Utils::getTimeDiffInMilliseconds(lane->mPending.front().first, Utils::getCurrentTime());
+        if (lane->mBytes >= mBatchSize || mShutdown || waited >= mTimeToWait) {
+          break;
+        }
+        lane->mChanged.wait_for(lock, boost::chrono::milliseconds(mTimeToWait - waited));
+      }
+      Uint32 bytes = 0;
+      while (!lane->mPending.empty() && (data->empty() || bytes < mBatchSize)) {
+        eBulk& bulk = lane->mPending.front().second;
+        bytes += bulk.mJSONLength;
+        events += bulk.mEvents.size();
+        data->push_back(std::move(bulk));
+        lane->mPending.pop_front();
+      }
+      lane->mBytes -= bytes;
     }
-    eBulk msg;
-    mQueue.wait_and_pop(msg);
-
-    mLock.lock();
-    mToProcess->push_back(msg);
-    mToProcessLength += msg.mJSONLength;
-    mToProcessEvents += msg.mEvents.size();
-    bool full = mToProcessLength >= mBatchSize;
-    mLock.unlock();
-
-    // Sends on size even while the timer sends: this thread then waits in processBatch instead of
-    // taking more bulks, which keeps a request, and the log rows one transaction deletes, near mBatchSize.
-    if (full) {
-      processBatch();
-    }
-  }
-}
-
-void TimedRestBatcher::processBatch() {
-  // The timer thread and run() both send. One request at a time: a subclass removes the log rows
-  // of a request through Ndb objects that one thread at a time may use.
-  boost::lock_guard<boost::mutex> sending(mSendLock);
-  if (mToProcessLength > 0) {
-    LOG_DEBUG("Process Bulk JSONs [" << mToProcessLength << "]");
-
-    mLock.lock();
-    std::vector<eBulk >* data = mToProcess;
-    mToProcess = new std::vector<eBulk >;
-    mToProcessLength = 0;
-    mCurrentQueueSize -= mToProcessEvents;
-    mToProcessEvents = 0;
-    mLock.unlock();
-
-    process(data);
-
+    mCurrentQueueSize -= events;
+    process(index, data);
     delete data;
   }
-
-  if(mShutdown){
-    LOG_INFO("Shutting down, remaining " << mQueue.size() << " bulks to process");
-    if(mQueue.empty()){
-      mQueue.push(eBulk());
-      Batcher::shutdown();
-    }
-  }
 }
 
-ParsingResponse TimedRestBatcher::httpPostRequest(std::string requestUrl, std::string json) {
+ParsingResponse TimedRestBatcher::httpPostRequest(int lane, std::string requestUrl, std::string json) {
   LOG_DEBUG("POST " << requestUrl << "\n" << json);
   ptime t1 = Utils::getCurrentTime();
-  ParsingResponse resp = handleHttpRequestWithRetry(HttpVerb::POST,requestUrl, json);
+  ParsingResponse resp = handleHttpRequestWithRetry(lane, requestUrl, json);
   ptime t2 = Utils::getCurrentTime();
   LOG_INFO("POST " << requestUrl << " [" << json.length() << "]  took " <<
                    Utils::getTimeDiffInMilliseconds(t1, t2) << " msec");
   return resp;
 }
 
-ParsingResponse TimedRestBatcher::httpDeleteRequest(std::string requestUrl) {
-  ptime t1 = Utils::getCurrentTime();
-  ParsingResponse resp = handleHttpRequestWithRetry(HttpVerb::DELETE,requestUrl, "");
-  ptime t2 = Utils::getCurrentTime();
-  LOG_INFO("DELETE " << requestUrl << " took " <<
-                     Utils::getTimeDiffInMilliseconds(t1, t2) << " msec");
-  return resp;
-}
-
-
-ParsingResponse TimedRestBatcher::handleHttpRequestWithRetry(HttpVerb verb,
-    std::string requestUrl, std::string json){
-  ParsingResponse pr = {false, false, ""};
-  do {
-    HttpResponse res;
-    if(verb == HttpVerb::POST) {
-      res = mHttpClient.post(requestUrl, json);
-    }else if (verb == HttpVerb::DELETE){
-      res = mHttpClient.delete_(requestUrl);
-    }
-    if(res.mSuccess){
-      pr = parseResponse(res.mResponse);
-      mElasticConnetionFailed = pr.mRetryable;
-      if(!pr.mRetryable){
+ParsingResponse TimedRestBatcher::handleHttpRequestWithRetry(int lane, std::string requestUrl, std::string json) {
+  ptime firstFailure;
+  for (int attempt = 1;; attempt++) {
+    HttpResponse res = mLanes[lane]->mHttpClient.post(requestUrl, json);
+    if (res.mSuccess) {
+      ParsingResponse pr = parseResponse(res.mResponse);
+      if (!pr.mRetryable) {
+        mElasticConnetionFailed = false;
         return pr;
       }
     }
-
-    if(!mElasticConnetionFailed){
-      mTimeElasticConnectionFailed = Utils::getCurrentTime();
+    if (attempt == 1) {
+      firstFailure = Utils::getCurrentTime();
+      boost::lock_guard<boost::mutex> guard(mFailureLock);
+      if (!mElasticConnetionFailed) {
+        mTimeElasticConnectionFailed = firstFailure;
+        mElasticConnetionFailed = true;
+      }
     }
-    mElasticConnetionFailed = true;
-    LOG_ERROR("Failed to connect to elastic, " << Utils::getTimeDiffInSeconds
-        (mTimeElasticConnectionFailed, Utils::getCurrentTime())
-                                               << " seconds have passed since first failure");
-    boost::this_thread::sleep(boost::posix_time::milliseconds(mTimeToWait));
-
-  } while(mElasticConnetionFailed);
-  return pr;
+    LOG_ERROR("Failed to connect to elastic, " << Utils::getTimeDiffInSeconds(firstFailure, Utils::getCurrentTime())
+              << " seconds have passed since first failure");
+    boost::this_thread::sleep(boost::posix_time::milliseconds(std::max(mTimeToWait, 1000)));
+  }
 }
 
 TimedRestBatcher::~TimedRestBatcher() {
-
+  for (Lane* lane : mLanes) {
+    delete lane;
+  }
 }

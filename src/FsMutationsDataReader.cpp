@@ -53,13 +53,13 @@ void FsMutationsDataReader::createJSON(Fmq* pending, INodeMap& inodes,
       // Outside a project's own datasets (DatasetRow::isIndexed). Deleting rather than dropping
       // the event also removes a document an older ePipe indexed for the file.
       LOG_DEBUG("Dataset " << row.mDatasetINodeId << " is not indexed, deleting " << row.mInodeId);
-      bulk.push(mFSLogTable.getLogRemovalHandler(row), row.mEventCreationTime,
+      bulk.push(mFSLogTable.getLogRemovalHandler(row), row.mInodeId, row.mEventCreationTime,
                 INodeRow::to_delete_json(mSearchIndex, row.mInodeId));
       continue;
     }
     if (row.isINodeOperation()) {
       if (!row.requiresReadingINode()) {
-        bulk.push(mFSLogTable.getLogRemovalHandler(row), row.mEventCreationTime,
+        bulk.push(mFSLogTable.getLogRemovalHandler(row), row.mInodeId, row.mEventCreationTime,
                 INodeRow::to_delete_json(mSearchIndex, row.mInodeId));
         continue;
       }
@@ -68,7 +68,7 @@ void FsMutationsDataReader::createJSON(Fmq* pending, INodeMap& inodes,
         LOG_DEBUG(
             " Data for inode: " << row.getParentId() << ", " << row
             .getINodeName() << ", " << row.mInodeId << " was not found");
-        bulk.push(mFSLogTable.getLogRemovalHandler(row), row.mEventCreationTime,
+        bulk.push(mFSLogTable.getLogRemovalHandler(row), row.mInodeId, row.mEventCreationTime,
                   INodeRow::to_delete_json(mSearchIndex, row.mInodeId));
         continue;
       }
@@ -82,7 +82,7 @@ void FsMutationsDataReader::createJSON(Fmq* pending, INodeMap& inodes,
         projectId = DatasetProjectSCache::getInstance().getProjectId(row.mDatasetINodeId);
       }
       //FsAdd, FsUpdate, FsRename are handled the same way
-      bulk.push(mFSLogTable.getLogRemovalHandler(row), row.mEventCreationTime,
+      bulk.push(mFSLogTable.getLogRemovalHandler(row), row.mInodeId, row.mEventCreationTime,
                 inode.to_create_json(mSearchIndex, datasetINodeId, projectId));
       LOG_DEBUG("handling mutation row json " << row.getPKStr() << " - end");
     } else if (row.isXAttrOperation()) {
@@ -99,7 +99,7 @@ void FsMutationsDataReader::createJSON(Fmq* pending, INodeMap& inodes,
 
       if (!row.requiresReadingXAttr()) {
         //handle delete xattr
-        bulk.push(mFSLogTable.getLogRemovalHandler(row), row.mEventCreationTime, XAttrRow::to_delete_json(mSearchIndex, row));
+        bulk.push(mFSLogTable.getLogRemovalHandler(row), row.mInodeId, row.mEventCreationTime, XAttrRow::to_delete_json(mSearchIndex, row));
         continue;
       }
 
@@ -108,14 +108,14 @@ void FsMutationsDataReader::createJSON(Fmq* pending, INodeMap& inodes,
       if(xattrs.find(mutationpk) == xattrs.end()){
         LOG_DEBUG(" Data for xattr: " << row.getXAttrName() << ", "
         << row.getNamespace() <<  " for inode " << row.mInodeId << " was not found");
-        bulk.push(mFSLogTable.getLogRemovalHandler(row), row.mEventCreationTime, XAttrRow::to_delete_json(mSearchIndex, row));
+        bulk.push(mFSLogTable.getLogRemovalHandler(row), row.mInodeId, row.mEventCreationTime, XAttrRow::to_delete_json(mSearchIndex, row));
         continue;
       }
 
       XAttrVec xattr = xattrs[mutationpk];
       if(xattr.empty()){
         LOG_DEBUG(" Data for all xattrs of inode " << row.mInodeId << " was not found");
-        bulk.push(mFSLogTable.getLogRemovalHandler(row), row.mEventCreationTime, XAttrRow::to_delete_json(mSearchIndex, row));
+        bulk.push(mFSLogTable.getLogRemovalHandler(row), row.mInodeId, row.mEventCreationTime, XAttrRow::to_delete_json(mSearchIndex, row));
         continue;
       }
 
@@ -124,15 +124,17 @@ void FsMutationsDataReader::createJSON(Fmq* pending, INodeMap& inodes,
         const LogHandler *const logh = std::next(it) != xattr.end() ? nullptr : mFSLogTable.getLogRemovalHandler(row);
         XAttrRow xAttrRow = *it;
         if (xAttrRow.mInodeId ==  row.mInodeId) {
-          bulk.push(logh, row.mEventCreationTime, xAttrRow.to_upsert_json(mSearchIndex, row.mOperation));
+          bulk.push(logh, row.mInodeId, row.mEventCreationTime, xAttrRow.to_upsert_json(mSearchIndex, row.mOperation));
         } else {
           LOG_DEBUG(" Data for xattr: " << row.getXAttrName() << ", "
           << row.getNamespace() <<  " for inode " << row.mInodeId << " was not ""found");
-          bulk.push(logh, row.mEventCreationTime, XAttrRow::to_delete_json(mSearchIndex, row));
+          bulk.push(logh, row.mInodeId, row.mEventCreationTime, XAttrRow::to_delete_json(mSearchIndex, row));
         }
       }
     }else{
       LOG_ERROR("Unknown fs operation " << row.to_string());
+      // Its log row goes, or every catch-up would read it again.
+      bulk.push(mFSLogTable.getLogRemovalHandler(row), row.mInodeId, row.mEventCreationTime, "");
     }
   }
 }

@@ -41,6 +41,38 @@ struct NdbTupleDidNotExist : public std::exception {
   }
 };
 
+// An NDB error that clears once RonDB is reachable again: a node or cluster failure, a node
+// restart, a timeout or overload.
+struct NdbRetryableError : public std::runtime_error {
+  NdbRetryableError(const std::string& context, const NdbError& error)
+  : std::runtime_error(context + " - error " + std::to_string(error.code) + ": " + error.message) {
+  }
+};
+
+inline bool isRetryable(const NdbError& error) {
+  return error.status == NdbError::TemporaryError || error.status == NdbError::UnknownResult;
+}
+
+// Runs fn until it returns without an NdbRetryableError, so work waits for RonDB while it is down
+// or restarting instead of failing. Each failed attempt must leave nothing half done.
+template<typename Fn>
+void withNdbRetry(const std::string& what, Fn fn) {
+  for (int attempt = 1;; attempt++) {
+    try {
+      fn();
+      if (attempt > 1) {
+        LOG_INFO(what << " succeeded after " << attempt << " attempts");
+      }
+      return;
+    } catch (const NdbRetryableError& e) {
+      if (attempt == 1 || attempt % 20 == 0) {
+        LOG_WARN(what << " waits for RonDB, attempt " << attempt << ": " << e.what());
+      }
+      boost::this_thread::sleep(boost::posix_time::milliseconds(std::min(5000, 100 << std::min(attempt, 6))));
+    }
+  }
+}
+
 class DBTableBase {
 public:
   DBTableBase(const std::string table) : mTableName(table) {
@@ -81,6 +113,14 @@ private:
 
 protected:
 
+  // Throws NdbRetryableError for an error that clears once RonDB is back, and exits on any other.
+  void ndbFail(const NdbError& error) const {
+    if (isRetryable(error)) {
+      throw NdbRetryableError(getName(), error);
+    }
+    LOG_NDB_API_FATAL(getName(), error);
+  }
+
   /*
    * Make sure to add the primary key columns first
    */
@@ -90,7 +130,7 @@ protected:
 
   const NdbDictionary::Dictionary* getDatabase(Ndb* connection) {
     const NdbDictionary::Dictionary* database = connection->getDictionary();
-    if (!database) LOG_NDB_API_FATAL(getName(), connection->getNdbError());
+    if (!database) ndbFail(connection->getNdbError());
     return database;
   }
 
@@ -101,7 +141,7 @@ protected:
   const NdbDictionary::Table* getTable(const NdbDictionary::Dictionary*
   database, std::string name) {
     const NdbDictionary::Table* table = database->getTable(name.c_str());
-    if (!table) LOG_NDB_API_FATAL(getName(), database->getNdbError());
+    if (!table) ndbFail(database->getNdbError());
     return table;
   }
 
@@ -113,32 +153,32 @@ protected:
     const NdbDictionary::Index* index = database->getIndex(index_name.c_str(), table_name.c_str());
     if (!index) {
       LOG_ERROR(getName() << " get index:" << index_name << " error");
-      LOG_NDB_API_FATAL(getName(), database->getNdbError());
+      ndbFail(database->getNdbError());
     }
     return index;
   }
 
   NdbOperation* getNdbOperation(NdbTransaction* transaction, const NdbDictionary::Table* table) {
     NdbOperation* op = transaction->getNdbOperation(table);
-    if (!op) LOG_NDB_API_FATAL(getName(), transaction->getNdbError());
+    if (!op) ndbFail(transaction->getNdbError());
     return op;
   }
 
   NdbScanOperation* getNdbScanOperation(NdbTransaction* transaction, const NdbDictionary::Table* table) {
     NdbScanOperation* op = transaction->getNdbScanOperation(table);
-    if (!op) LOG_NDB_API_FATAL(getName(), transaction->getNdbError());
+    if (!op) ndbFail(transaction->getNdbError());
     return op;
   }
 
   NdbRecAttr* getNdbOperationValue(NdbOperation* op, const std::string& column_name) {
     NdbRecAttr* col = op->getValue(column_name.c_str());
-    if (!col) LOG_NDB_API_FATAL(getName(), op->getNdbError());
+    if (!col) ndbFail(op->getNdbError());
     return col;
   }
 
   NdbRecAttr* getNdbOperationValue(NdbOperation* op, const NdbDictionary::Column* column) {
     NdbRecAttr* col = op->getValue(column);
-    if (!col) LOG_NDB_API_FATAL(getName(), op->getNdbError());
+    if (!col) ndbFail(op->getNdbError());
     return col;
   }
 
@@ -160,7 +200,7 @@ protected:
     const NdbDictionary::Dictionary* database = getDatabase(connection);
     NdbDictionary::Dictionary::List list;
     if (database->listIndexes(list, getName().c_str()) != 0) {
-      LOG_NDB_API_FATAL(getName(), database->getNdbError());
+      ndbFail(database->getNdbError());
     }
     std::string best;
     unsigned bestNoOfColumns = 0;
@@ -187,25 +227,25 @@ protected:
 
   NdbIndexOperation* getNdbIndexOperation(NdbTransaction* transaction, const NdbDictionary::Index* index) {
     NdbIndexOperation* op = transaction->getNdbIndexOperation(index);
-    if (!op) LOG_NDB_API_FATAL(getName(), transaction->getNdbError());
+    if (!op) ndbFail(transaction->getNdbError());
     return op;
   }
 
   NdbIndexScanOperation* getNdbIndexScanOperation(NdbTransaction* transaction, const NdbDictionary::Index* index) {
     NdbIndexScanOperation* op = transaction->getNdbIndexScanOperation(index);
-    if (!op) LOG_NDB_API_FATAL(getName(), transaction->getNdbError());
+    if (!op) ndbFail(transaction->getNdbError());
     return op;
   }
 
   NdbTransaction* startNdbTransaction(Ndb* connection) {
     NdbTransaction* ts = connection->startTransaction();
-    if (!ts) LOG_NDB_API_FATAL(getName(), connection->getNdbError());
+    if (!ts) ndbFail(connection->getNdbError());
     return ts;
   }
 
   NdbTransaction* startNdbTransaction(Ndb* connection, const NdbDictionary::Table* table, const Ndb::Key_part_ptr* keyData) {
     NdbTransaction* ts = connection->startTransaction(table, keyData);
-    if (!ts) LOG_NDB_API_FATAL(getName(), connection->getNdbError());
+    if (!ts) ndbFail(connection->getNdbError());
     return ts;
   }
 
@@ -215,7 +255,7 @@ protected:
       if(error.classification == NdbError::NoDataFound && error.code == 626){
         throw NdbTupleDidNotExist();
       }else{
-        LOG_NDB_API_FATAL(getName(), transaction->getNdbError());
+        ndbFail(transaction->getNdbError());
       }
     }
   }

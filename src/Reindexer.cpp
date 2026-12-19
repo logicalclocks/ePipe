@@ -61,7 +61,7 @@ Reindexer::Reindexer(const char* connection_string, const char* database_name,
 : ClusterConnectionBase(connection_string, database_name, meta_database_name, hive_meta_database_name),
   mSearchIndex(search_index), mLRUCap(lru_cap) {
   mElasticSearch = new ProjectsElasticSearch(elastic_client_config, elastic_issue_time,
-          elastic_batch_size, false, MConn());
+          elastic_batch_size, false, std::vector<MConn>{MConn()});
 }
 
 void Reindexer::run() {
@@ -95,7 +95,7 @@ void Reindexer::run() {
       continue;
     }
     eBulk projectBulk;
-    projectBulk.push(Utils::getCurrentTime(), project.to_upsert_json(mSearchIndex, projectInode.mId));
+    projectBulk.push(projectInode.mId, Utils::getCurrentTime(), project.to_upsert_json(mSearchIndex, projectInode.mId));
     mElasticSearch->addData(projectBulk);
 
     DatasetVec projectDatasets = datasetsTable.getByProjectId(metaConn, project.mId);
@@ -115,7 +115,7 @@ void Reindexer::run() {
       }
 
       eBulk bulk;
-      bulk.push(Utils::getCurrentTime(), dataset.to_upsert_json(mSearchIndex, datasetInode.mId));
+      bulk.push(datasetInode.mId, Utils::getCurrentTime(), dataset.to_upsert_json(mSearchIndex, datasetInode.mId));
       mElasticSearch->addData(bulk);
 
       dsInfoMap[datasetInode.mId] = DatasetInfo(dataset.mProjectId, dataset.mDatasetName);
@@ -160,7 +160,7 @@ void Reindexer::run() {
           inodesWithXAttrs.insert(inode.mId);
         }
 
-        bulk.push(Utils::getCurrentTime(), inode.to_create_json(mSearchIndex, datasetInodeId, projectId));
+        bulk.push(inode.mId, Utils::getCurrentTime(), inode.to_create_json(mSearchIndex, datasetInodeId, projectId));
         totalInodes++;
         datasetInodes++;
       }
@@ -193,7 +193,7 @@ void Reindexer::run() {
     for(XAttrVec::iterator xit = xattrs.begin(); xit != xattrs.end(); ++xit){
       XAttrRow xAttrRow = *xit;
       if(xAttrRow.mInodeId == inodeId){
-        bulk.push(Utils::getCurrentTime(), xAttrRow.to_upsert_json(mSearchIndex));
+        bulk.push(xAttrRow.mInodeId, Utils::getCurrentTime(), xAttrRow.to_upsert_json(mSearchIndex));
       }else{
         if(datasetInodeIds.find(inodeId) == datasetInodeIds.end()){
           LOG_WARN("XAttrs doesn't exists for [" << inodeId << "] - " << xAttrRow.to_string());

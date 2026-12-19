@@ -69,6 +69,22 @@ start_epipe() {
   kill -0 "$EPIPE_PID" || { echo "FAIL $name: ePipe exited at startup"; tail -20 "$WORK/logs/$name.out"; exit 1; }
 }
 
+# Passes when the scenario's log has the line.
+expect_log() {
+  local name=$1 line=$2 what=$3
+  if grep -qF "$line" "$WORK/logs/$name.out" "$WORK"/logs/"$name"/*.log 2>/dev/null; then
+    echo "PASS $what"
+  else
+    echo "FAIL $what: no '$line' in the log"; FAILED=1
+  fi
+}
+
+# Retries a statement while RonDB comes back.
+sql_retry() {
+  for _ in $(seq 1 60); do sql "$@" 2>/dev/null && return 0; sleep 2; done
+  sql "$@"
+}
+
 stop_epipe() {
   kill -0 "$EPIPE_PID" 2>/dev/null || { echo "FAIL ePipe died"; FAILED=1; }
   kill "$EPIPE_PID" 2>/dev/null || true
@@ -232,6 +248,110 @@ else
   echo "FAIL inode lookups by id did not switch to inode_idx"; FAILED=1
 fi
 python3 -I "$HERE/check.py" fallback "$WORK/bulk.jsonl" || FAILED=1
+
+echo "== Scenario backlog: a log bigger than the room ePipe has for it"
+sql < "$HERE/backlog.sql"
+start_epipe backlog "hopsworks = true" "hivecleaner = false" "fs_mutations_tu = 100" "fs_mutations_tu = 10" "fs_mutations_tu = 2" \
+  "max_pending_events = 40" "elastic_concurrency = 4"
+wait_for "select count(*) from hops.hdfs_metadata_log" 0 "630 log rows written while ePipe was down consumed with room for 40"
+# One transaction, so one epoch, larger than the room: admitted whole or not at all.
+sql hops -e "
+INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name)
+WITH RECURSIVE n(i) AS (SELECT 1000 UNION ALL SELECT i + 1 FROM n WHERE i < 1299)
+SELECT 4, i, 4, -1, -1, '-1', 2, 4, 4, CONCAT('f', i, '.csv') FROM n WHERE i % 10 <> 0;"
+wait_for "select count(*) from hops.hdfs_metadata_log" 0 "an update of 270 files in one transaction consumed with room for 40"
+sleep 1
+stop_epipe
+python3 -I "$HERE/check.py" backlog "$WORK/bulk.jsonl" || FAILED=1
+expect_log backlog "hdfs_metadata_log caught up (start): 630 rows from the log" "the backlog read from the log in passes the room allows"
+expect_log backlog "hdfs_metadata_log catches up from the log: the pipeline is full" "events that found no room read from the log"
+
+echo "== Scenario lost: events RonDB drops when ePipe's event buffer is full"
+start_epipe lost "hopsworks = true" "hivecleaner = false" "fs_mutations_tu = 100" "fs_mutations_tu = 100" "fs_mutations_tu = 2" \
+  "eventbuffer_max_mb = 1"
+# The first transaction overfills the 1 MB event buffer. RonDB then drops the events of the
+# epoch after it, which the single-row changes written every 20 ms are certain to fall in.
+sql hops -e "
+INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name)
+WITH RECURSIVE n(i) AS (SELECT 1000 UNION ALL SELECT i + 1 FROM n WHERE i < 1149),
+               t(lt) AS (SELECT 10 UNION ALL SELECT lt + 1 FROM t WHERE lt < 76)
+SELECT 4, i, lt, -1, -1, '-1', 2, 4, 4, CONCAT('f', i, '.csv') FROM n, t;
+INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name) VALUES (4, 1150, 10, -1, -1, '-1', 2, 4, 4, 'f1150.csv'); DO SLEEP(0.02);
+INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name) VALUES (4, 1151, 10, -1, -1, '-1', 2, 4, 4, 'f1151.csv'); DO SLEEP(0.02);
+INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name) VALUES (4, 1152, 10, -1, -1, '-1', 2, 4, 4, 'f1152.csv'); DO SLEEP(0.02);
+INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name) VALUES (4, 1153, 10, -1, -1, '-1', 2, 4, 4, 'f1153.csv'); DO SLEEP(0.02);
+INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name) VALUES (4, 1154, 10, -1, -1, '-1', 2, 4, 4, 'f1154.csv'); DO SLEEP(0.02);
+INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name) VALUES (4, 1155, 10, -1, -1, '-1', 2, 4, 4, 'f1155.csv'); DO SLEEP(0.02);
+INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name) VALUES (4, 1156, 10, -1, -1, '-1', 2, 4, 4, 'f1156.csv'); DO SLEEP(0.02);
+INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name) VALUES (4, 1157, 10, -1, -1, '-1', 2, 4, 4, 'f1157.csv'); DO SLEEP(0.02);
+INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name) VALUES (4, 1158, 10, -1, -1, '-1', 2, 4, 4, 'f1158.csv'); DO SLEEP(0.02);
+INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name) VALUES (4, 1159, 10, -1, -1, '-1', 2, 4, 4, 'f1159.csv'); DO SLEEP(0.02);
+INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name) VALUES (4, 1160, 10, -1, -1, '-1', 2, 4, 4, 'f1160.csv'); DO SLEEP(0.02);
+INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name) VALUES (4, 1161, 10, -1, -1, '-1', 2, 4, 4, 'f1161.csv'); DO SLEEP(0.02);
+INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name) VALUES (4, 1162, 10, -1, -1, '-1', 2, 4, 4, 'f1162.csv'); DO SLEEP(0.02);
+INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name) VALUES (4, 1163, 10, -1, -1, '-1', 2, 4, 4, 'f1163.csv'); DO SLEEP(0.02);
+INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name) VALUES (4, 1164, 10, -1, -1, '-1', 2, 4, 4, 'f1164.csv'); DO SLEEP(0.02);
+INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name) VALUES (4, 1165, 10, -1, -1, '-1', 2, 4, 4, 'f1165.csv'); DO SLEEP(0.02);
+INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name) VALUES (4, 1166, 10, -1, -1, '-1', 2, 4, 4, 'f1166.csv'); DO SLEEP(0.02);
+INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name) VALUES (4, 1167, 10, -1, -1, '-1', 2, 4, 4, 'f1167.csv'); DO SLEEP(0.02);
+INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name) VALUES (4, 1168, 10, -1, -1, '-1', 2, 4, 4, 'f1168.csv'); DO SLEEP(0.02);
+INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name) VALUES (4, 1169, 10, -1, -1, '-1', 2, 4, 4, 'f1169.csv'); DO SLEEP(0.02);
+INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name) VALUES (4, 1170, 10, -1, -1, '-1', 2, 4, 4, 'f1170.csv'); DO SLEEP(0.02);
+INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name) VALUES (4, 1171, 10, -1, -1, '-1', 2, 4, 4, 'f1171.csv'); DO SLEEP(0.02);
+INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name) VALUES (4, 1172, 10, -1, -1, '-1', 2, 4, 4, 'f1172.csv'); DO SLEEP(0.02);
+INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name) VALUES (4, 1173, 10, -1, -1, '-1', 2, 4, 4, 'f1173.csv'); DO SLEEP(0.02);
+INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name) VALUES (4, 1174, 10, -1, -1, '-1', 2, 4, 4, 'f1174.csv'); DO SLEEP(0.02);
+INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name) VALUES (4, 1175, 10, -1, -1, '-1', 2, 4, 4, 'f1175.csv'); DO SLEEP(0.02);
+INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name) VALUES (4, 1176, 10, -1, -1, '-1', 2, 4, 4, 'f1176.csv'); DO SLEEP(0.02);
+INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name) VALUES (4, 1177, 10, -1, -1, '-1', 2, 4, 4, 'f1177.csv'); DO SLEEP(0.02);
+INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name) VALUES (4, 1178, 10, -1, -1, '-1', 2, 4, 4, 'f1178.csv'); DO SLEEP(0.02);
+INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name) VALUES (4, 1179, 10, -1, -1, '-1', 2, 4, 4, 'f1179.csv'); DO SLEEP(0.02);
+INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name) VALUES (4, 1180, 10, -1, -1, '-1', 2, 4, 4, 'f1180.csv'); DO SLEEP(0.02);
+INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name) VALUES (4, 1181, 10, -1, -1, '-1', 2, 4, 4, 'f1181.csv'); DO SLEEP(0.02);
+INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name) VALUES (4, 1182, 10, -1, -1, '-1', 2, 4, 4, 'f1182.csv'); DO SLEEP(0.02);
+INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name) VALUES (4, 1183, 10, -1, -1, '-1', 2, 4, 4, 'f1183.csv'); DO SLEEP(0.02);
+INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name) VALUES (4, 1184, 10, -1, -1, '-1', 2, 4, 4, 'f1184.csv'); DO SLEEP(0.02);
+INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name) VALUES (4, 1185, 10, -1, -1, '-1', 2, 4, 4, 'f1185.csv'); DO SLEEP(0.02);
+INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name) VALUES (4, 1186, 10, -1, -1, '-1', 2, 4, 4, 'f1186.csv'); DO SLEEP(0.02);
+INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name) VALUES (4, 1187, 10, -1, -1, '-1', 2, 4, 4, 'f1187.csv'); DO SLEEP(0.02);
+INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name) VALUES (4, 1188, 10, -1, -1, '-1', 2, 4, 4, 'f1188.csv'); DO SLEEP(0.02);
+INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name) VALUES (4, 1189, 10, -1, -1, '-1', 2, 4, 4, 'f1189.csv'); DO SLEEP(0.02);
+INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name) VALUES (4, 1190, 10, -1, -1, '-1', 2, 4, 4, 'f1190.csv'); DO SLEEP(0.02);
+INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name) VALUES (4, 1191, 10, -1, -1, '-1', 2, 4, 4, 'f1191.csv'); DO SLEEP(0.02);
+INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name) VALUES (4, 1192, 10, -1, -1, '-1', 2, 4, 4, 'f1192.csv'); DO SLEEP(0.02);
+INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name) VALUES (4, 1193, 10, -1, -1, '-1', 2, 4, 4, 'f1193.csv'); DO SLEEP(0.02);
+INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name) VALUES (4, 1194, 10, -1, -1, '-1', 2, 4, 4, 'f1194.csv'); DO SLEEP(0.02);
+INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name) VALUES (4, 1195, 10, -1, -1, '-1', 2, 4, 4, 'f1195.csv'); DO SLEEP(0.02);
+INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name) VALUES (4, 1196, 10, -1, -1, '-1', 2, 4, 4, 'f1196.csv'); DO SLEEP(0.02);
+INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name) VALUES (4, 1197, 10, -1, -1, '-1', 2, 4, 4, 'f1197.csv'); DO SLEEP(0.02);
+INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name) VALUES (4, 1198, 10, -1, -1, '-1', 2, 4, 4, 'f1198.csv'); DO SLEEP(0.02);
+INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name) VALUES (4, 1199, 10, -1, -1, '-1', 2, 4, 4, 'f1199.csv'); DO SLEEP(0.02);"
+wait_for "select count(*) from hops.hdfs_metadata_log" 0 "10,100 log rows consumed"
+sleep 1
+stop_epipe
+python3 -I "$HERE/check.py" lost "$WORK/bulk.jsonl" || FAILED=1
+expect_log lost "hdfs_metadata_log catches up from the log: events lost" "the overflow of the event buffer seen"
+if grep -qE "caught up \(events lost[^)]*\): [1-9][0-9]* rows from the log" "$WORK"/logs/lost/*.log; then
+  echo "PASS the rows whose events were dropped read from the log"
+else
+  echo "FAIL no rows read from the log after events were dropped"; FAILED=1
+fi
+
+echo "== Scenario restart: RonDB fails and comes back while ePipe runs"
+start_epipe restart "hopsworks = true" "hivecleaner = false" "fs_mutations_tu = 100" "fs_mutations_tu = 10" "fs_mutations_tu = 2"
+sql hops -e "INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name) VALUES (4, 1001, 200, -1, -1, '-1', 2, 4, 4, 'f1001.csv');"
+wait_for "select count(*) from hops.hdfs_metadata_log" 0 "update before the failure consumed"
+pkill -9 -f "ndbmtd --ndb-connectstring=$CS" || true
+sleep 5
+"$RONDB_DIR/bin/ndbmtd" --ndb-connectstring="$CS" --ndb-nodeid=1
+"$RONDB_DIR/bin/ndb_waiter" -c "$CS" --timeout=300 >/dev/null
+sql_retry hops -e "INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name) VALUES (4, 1002, 200, -1, -1, '-1', 2, 4, 4, 'f1002.csv');"
+wait_for "select count(*) from hops.hdfs_metadata_log" 0 "update after RonDB came back consumed"
+sleep 1
+stop_epipe
+python3 -I "$HERE/check.py" restart "$WORK/bulk.jsonl" || FAILED=1
+expect_log restart "hdfs_metadata_log: cluster failure; subscribing to its events again" "the tailer saw the cluster failure"
+expect_log restart "hdfs_metadata_log caught up (cluster failure)" "the tailer subscribed again and read what it missed"
 
 HIVE_COUNTS="select concat_ws(' ', (select count(*) from TBLS), (select count(*) from TABLE_PARAMS), (select count(*) from TAB_COL_STATS), (select count(*) from SDS), (select count(*) from SD_PARAMS), (select count(*) from CDS), (select count(*) from COLUMNS_V2), (select count(*) from SERDES), (select count(*) from SERDE_PARAMS))"
 

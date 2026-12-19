@@ -22,9 +22,9 @@
 
 //const static ptime EPOCH_TIME(boost::gregorian::date(1970,1,1)); 
 
-FsMutationsTableTailer::FsMutationsTableTailer(Ndb* ndb, Ndb* ndbRecovery,
-    const int poll_maxTimeToWait, const Barrier barrier) : RCTableTailer(ndb,
-        ndbRecovery, new FsMutationsLogTable(), poll_maxTimeToWait, barrier) {
+FsMutationsTableTailer::FsMutationsTableTailer(Ndb* ndb, const int poll_maxTimeToWait,
+    const Barrier barrier, CatchUpConf catchUp) : RCTableTailer(ndb, new FsMutationsLogTable(),
+        poll_maxTimeToWait, barrier, catchUp) {
   mQueue = new CFSq();
   mCurrentPriorityQueue = new FSpq();
   //    mTimeTakenForEventsToArrive = 0;
