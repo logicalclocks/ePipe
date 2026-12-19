@@ -43,7 +43,7 @@ public:
   {
     AnyMap key;
     key[0] = TBLID;
-    int count = deleteByIndex(conn, "TCSTIDIndex", key);
+    int count = deleteByIndex(conn, getOrderedIndexOn(conn, "TBL_ID"), key);
     LOG_INFO("Removed " << count << " entries of TAB_COL_STATS for TBL_ID: " << TBLID);
   }
 };

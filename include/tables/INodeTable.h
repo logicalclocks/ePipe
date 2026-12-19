@@ -230,6 +230,11 @@ private:
 };
 typedef CacheSingleton<FVInodeCache> FeatureViewInodeCache;
 
+// The hash part of the UNIQUE KEY inode_id_unique (id) that HopsFS 3.4.3.3 adds.
+// HopsFS keeps the older non-unique inode_idx only until every NameNode uses it.
+#define INODE_ID_UNIQUE_INDEX "inode_id_unique$unique"
+#define INODE_ID_INDEX "inode_idx"
+
 class INodeTable : public DBTable<INodeRow> {
 public:
 
@@ -301,11 +306,17 @@ public:
     return inode;
   }
 
-  // This method should be avoid as much as possible since it triggers an index scan
+  // A point lookup when inode_id_unique exists, otherwise a scan of every partition.
   INodeRow getByInodeId(Ndb* connection, Int64 inodeId) {
     AnyMap key;
     key[3] = inodeId;
-    INodeVec inodes = doRead(connection, "inode_idx", key);
+    if (!mHasUniqueIdIndex) {
+      // The schema upgrade swallows a failed build of inode_id_unique, so it may be missing.
+      mHasUniqueIdIndex = hasIndex(connection, INODE_ID_UNIQUE_INDEX);
+      LOG_INFO("hdfs_inodes lookups by id use " << (mHasUniqueIdIndex.get() ? INODE_ID_UNIQUE_INDEX : INODE_ID_INDEX));
+    }
+    INodeVec inodes = mHasUniqueIdIndex.get() ? doReadByUniqueIndex(connection, INODE_ID_UNIQUE_INDEX, key)
+                                              : doRead(connection, INODE_ID_INDEX, key);
     INodeRow row;
     if (inodes.size() > 1) {
       LOG_ERROR("INodeId must be unique, got " << inodes.size()
@@ -392,6 +403,7 @@ public:
 private:
   UserTable mUsersTable;
   GroupTable mGroupsTable;
+  boost::optional<bool> mHasUniqueIdIndex;
 
 };
 #endif /* INODETABLE_H */

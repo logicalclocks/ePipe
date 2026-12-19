@@ -55,8 +55,8 @@ public:
     if (index < mColumns.size()) {
       return mColumns[index];
     }
-    LOG_ERROR("---");
-    return NULL;
+    LOG_ERROR(mTableName << ": no column at index " << index);
+    return "";
   }
 
   strvec_size_type getNoColumns() const {
@@ -67,7 +67,7 @@ public:
     const char** columns = new const char*[getNoColumns()];
     for (strvec_size_type i = 0; i < getNoColumns(); i++) {
       std::string colStr = getColumn(i);
-      char* col = new char[colStr.size()];
+      char* col = new char[colStr.size() + 1];
       strcpy(col, colStr.c_str());
       columns[i] = col;
     }
@@ -77,6 +77,7 @@ public:
 private:
   const std::string mTableName;
   StrVec mColumns;
+  boost::unordered_map<std::string, std::string> mOrderedIndexByColumn;
 
 protected:
 
@@ -141,6 +142,55 @@ protected:
     return col;
   }
 
+  bool hasIndex(Ndb* connection, const std::string& index_name) {
+    return getDatabase(connection)->getIndex(index_name.c_str(), getName().c_str()) != nullptr;
+  }
+
+  /*
+   * The narrowest ordered index whose first column is the given column; exits
+   * when the table has none. Use it where index names differ between schema
+   * versions of the same table, as in the Hive metastore before and after the
+   * upgrade to Hive 4.
+   */
+  std::string getOrderedIndexOn(Ndb* connection, const std::string& column) {
+    auto cached = mOrderedIndexByColumn.find(column);
+    if (cached != mOrderedIndexByColumn.end()) {
+      return cached->second;
+    }
+    const NdbDictionary::Dictionary* database = getDatabase(connection);
+    NdbDictionary::Dictionary::List list;
+    if (database->listIndexes(list, getName().c_str()) != 0) {
+      LOG_NDB_API_FATAL(getName(), database->getNdbError());
+    }
+    std::string best;
+    unsigned bestNoOfColumns = 0;
+    for (unsigned i = 0; i < list.count; i++) {
+      if (list.elements[i].type != NdbDictionary::Object::OrderedIndex) {
+        continue;
+      }
+      const NdbDictionary::Index* index = database->getIndex(list.elements[i].name, getName().c_str());
+      if (index == nullptr || column != index->getColumn(0)->getName()) {
+        continue;
+      }
+      if (best.empty() || index->getNoOfColumns() < bestNoOfColumns) {
+        best = list.elements[i].name;
+        bestNoOfColumns = index->getNoOfColumns();
+      }
+    }
+    if (best.empty()) {
+      LOG_FATAL(getName() << " has no ordered index that starts with column " << column);
+    }
+    LOG_INFO(getName() << " uses index " << best << " for lookups on " << column);
+    mOrderedIndexByColumn[column] = best;
+    return best;
+  }
+
+  NdbIndexOperation* getNdbIndexOperation(NdbTransaction* transaction, const NdbDictionary::Index* index) {
+    NdbIndexOperation* op = transaction->getNdbIndexOperation(index);
+    if (!op) LOG_NDB_API_FATAL(getName(), transaction->getNdbError());
+    return op;
+  }
+
   NdbIndexScanOperation* getNdbIndexScanOperation(NdbTransaction* transaction, const NdbDictionary::Index* index) {
     NdbIndexScanOperation* op = transaction->getNdbIndexScanOperation(index);
     if (!op) LOG_NDB_API_FATAL(getName(), transaction->getNdbError());
@@ -162,7 +212,6 @@ protected:
   void executeTransaction(NdbTransaction* transaction, NdbTransaction::ExecType exec_type) {
     if (transaction->execute(exec_type) == -1) {
       const NdbError& error = transaction->getNdbError();
-      LOG_ERROR(mTableName << ": transaction got error code: " << error.code << " msg: " << error.message);
       if(error.classification == NdbError::NoDataFound && error.code == 626){
         throw NdbTupleDidNotExist();
       }else{
@@ -263,11 +312,36 @@ protected:
     return strOut;
   }
 
+  // Inverse of latin1_to_utf8, for strings read with get_string and used again as keys.
+  std::string utf8_to_latin1(const std::string &str) {
+    std::string strOut;
+    for (size_t i = 0; i < str.size(); i++) {
+      uint8_t ch = str[i];
+      if (ch < 0x80) {
+        strOut.push_back(ch);
+      } else if ((ch & 0xe0) == 0xc0 && i + 1 < str.size()) {
+        unsigned codePoint = ((ch & 0x1f) << 6) | (static_cast<uint8_t>(str[i + 1]) & 0x3f);
+        strOut.push_back(codePoint <= 0xff ? static_cast<char>(codePoint) : '?');
+        i++;
+      } else {
+        // Beyond Latin-1, which no latin1 column can hold: skip the continuation bytes.
+        while (i + 1 < str.size() && (static_cast<uint8_t>(str[i + 1]) & 0xc0) == 0x80) {
+          i++;
+        }
+        strOut.push_back('?');
+      }
+    }
+    return strOut;
+  }
+
   /*
    Extracts the string from given NdbRecAttr
    Uses get_byte_array internally
    */
   std::string get_string(const NdbRecAttr* attr) {
+    if (attr->isNULL() != 0) {
+      return "";
+    }
     size_t attr_bytes;
     const char* data_start_ptr = NULL;
 
@@ -282,9 +356,17 @@ protected:
           str = str.substr(0, endpos + 1);
         }
       }
-      return latin1_to_utf8(str);
+      switch (attr->getType()) {
+        // Binary columns (xattr values) already hold the client's UTF-8 bytes.
+        case NdbDictionary::Column::Binary:
+        case NdbDictionary::Column::Varbinary:
+        case NdbDictionary::Column::Longvarbinary:
+          return str;
+        default:
+          return latin1_to_utf8(str);
+      }
     }
-    return NULL;
+    return "";
   }
 };
 

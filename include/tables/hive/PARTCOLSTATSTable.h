@@ -43,7 +43,7 @@ public:
   {
     AnyMap key;
     key[0] = PARTID;
-    int count = deleteByIndex(conn, "PartIndex", key);
+    int count = deleteByIndex(conn, getOrderedIndexOn(conn, "PART_ID"), key);
     LOG_INFO("Removed " << count << " entries of PART_COL_STATS for PART_ID: " << PARTID);
   }
 };

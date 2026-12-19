@@ -43,7 +43,7 @@ public:
   {
     AnyMap key;
     key[0] = CDID;
-    int count = deleteByIndex(conn, "COLUMNS_V2_N49", key);
+    int count = deleteByIndex(conn, getOrderedIndexOn(conn, "CD_ID"), key);
     LOG_INFO("Removed " << count << " entries of COLUMNS_V2 for CD_ID: " << CDID);
   }
 };

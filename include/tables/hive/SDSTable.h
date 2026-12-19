@@ -61,7 +61,7 @@ public:
   bool hasCDID(Ndb* conn, Int64 pCDID){
     AnyMap key;
     key[1] = pCDID;
-    return rowsExists(conn, "SDS_N50", key);
+    return rowsExists(conn, getOrderedIndexOn(conn, "CD_ID"), key);
   }
   
 };

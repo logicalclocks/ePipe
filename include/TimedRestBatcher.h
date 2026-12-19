@@ -93,9 +93,9 @@ private:
 };
 
 struct eBulk {
-  Uint64 mProcessingIndex;
+  Uint64 mProcessingIndex = 0;
   std::deque<eEvent> mEvents;
-  Uint32 mJSONLength;
+  Uint32 mJSONLength = 0;
   ptime mStartProcessing;
   ptime mEndProcessing;
 

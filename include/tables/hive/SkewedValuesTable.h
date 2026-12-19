@@ -47,7 +47,7 @@ public:
   bool hasStringListID(Ndb* conn, Int64 pStringListID){
     AnyMap key;
     key[2] = pStringListID;
-    return rowsExists(conn, "SKEWED_VALUES_N49", key);
+    return rowsExists(conn, getOrderedIndexOn(conn, "STRING_LIST_ID_EID"), key);
   }
 
 };

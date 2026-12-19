@@ -45,7 +45,7 @@ public:
   bool hasStringListID(Ndb* conn, Int64 pStringListID){
     AnyMap key;
     key[1] = pStringListID;
-    return rowsExists(conn, "SKEWED_COL_VALUE_LOC_MAP_N49", key);
+    return rowsExists(conn, getOrderedIndexOn(conn, "STRING_LIST_ID_KID"), key);
   }
 };
 #endif //EPIPE_SKEWEDLOCTABLE_H

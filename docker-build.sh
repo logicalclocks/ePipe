@@ -4,29 +4,24 @@ set -e
 
 if [ "$1" == "-h" ] || [ "$1" == "--help" ]; then
     echo "Usage."
-    echo "./docker_build.sh [image_prefix] [--with-rondb]"
+    echo "./docker-build.sh [image_prefix]"
     echo "  image_prefix - the prefix to be used with the docker image name."
     exit 0
 fi
 
 PREFIX=$1
-WITH_RONDB=$2
 
 USERID=`id -u`
 GROUPID=`id -g`
 
-RONDB_VERSION="22.10.3"
+RONDB_VERSION="26.02.18"
 GLIBC_VERSION="2.28"
-UBUNTU_IMAGE="22.04"
+UBUNTU_IMAGE="24.04"
 
-# for testing on mac m1 
 ARCH="x86_64"
-if [ `uname -m` = "arm64" ]; then
+if [ `uname -m` = "arm64" ] || [ `uname -m` = "aarch64" ]; then
     echo "Running on ARM"
     ARCH="arm64_v8"
-    RONDB_VERSION="22.10.3"
-    GLIBC_VERSION="2.28"
-    UBUNTU_IMAGE="focal"
 fi
 
 command -v "docker"
@@ -44,40 +39,17 @@ rm -rf builds
 mkdir builds
 echo "$EPIPE_VERSION" > builds/version
 
-PLATFORMS=(debian rhel)
-# run with rondb only on ubuntu
-if [ "$PREFIX" != "" ] && [ "$WITH_RONDB" == "--with-rondb" ] ; then
-  PLATFORMS=(debian)
+DOCKER_IMAGE="epipe_build_ubuntu_${UBUNTU_IMAGE}:${EPIPE_VERSION}"
+if [ "$PREFIX" != "" ]; then
+  DOCKER_IMAGE="${PREFIX}_${DOCKER_IMAGE}"
 fi
 
-for platform in "${PLATFORMS[@]}";
-do
-  SUFFIX_OS_VERSION="8"
-  DOCKER_FILE_DIR="centos"
-  if [ "$platform" == "debian" ]; then
-    DOCKER_FILE_DIR="ubuntu"
-    SUFFIX_OS_VERSION="${UBUNTU_IMAGE}"
-  fi
+DOCKER_BUILD_ARGS="--build-arg userid=${USERID} --build-arg groupid=${GROUPID} --build-arg arch=${ARCH} --build-arg rondb_version=${RONDB_VERSION} --build-arg glibc_version=${GLIBC_VERSION} --build-arg ubuntu_image=${UBUNTU_IMAGE}"
 
-  # run with rondb
-  if [ "$PREFIX" != "" ] && [ "$WITH_RONDB" == "--with-rondb" ] ; then
-    DOCKER_FILE_DIR="ubuntu/with-rondb"
-  fi
+echo "Creating docker image ${DOCKER_IMAGE} with args ${DOCKER_BUILD_ARGS}"
+docker build ${DOCKER_BUILD_ARGS} ./docker/ubuntu -t $DOCKER_IMAGE
 
-  DOCKER_IMAGE="epipe_build_${DOCKER_FILE_DIR}_${SUFFIX_OS_VERSION}:${EPIPE_VERSION}"
-  if [ "$PREFIX" != "" ]; then
-    DOCKER_IMAGE="${PREFIX}_epipe_build_${DOCKER_FILE_DIR}_${SUFFIX_OS_VERSION}:${EPIPE_VERSION}"
-  fi
+echo "Building using $DOCKER_IMAGE"
+docker run --rm -v "$PWD":/usr/epipe:z -w /usr/epipe "$DOCKER_IMAGE" ./build.sh
 
-  DOCKER_BUILD_ARGS="--build-arg userid=${USERID} --build-arg groupid=${GROUPID} --build-arg arch=${ARCH} --build-arg rondb_version=${RONDB_VERSION} --build-arg glibc_version=${GLIBC_VERSION} --build-arg ubuntu_image=${UBUNTU_IMAGE}"
-  
-  echo "Creating docker image ${DOCKER_IMAGE} with args ${DOCKER_BUILD_ARGS}"
-  docker build ${DOCKER_BUILD_ARGS} ./docker/${DOCKER_FILE_DIR} -t $DOCKER_IMAGE
-
-  echo "Building $platform using $DOCKER_IMAGE"
-  docker run --rm -v "$PWD":/usr/epipe:z -w /usr/epipe "$DOCKER_IMAGE" ./build.sh
-
-  EPIPE_BUILD_PATH="builds/${platform}"
-  mkdir -p $EPIPE_BUILD_PATH
-  mv epipe-${EPIPE_VERSION}.tar.gz $EPIPE_BUILD_PATH/
-done
+mv epipe-${EPIPE_VERSION}.tar.gz builds/

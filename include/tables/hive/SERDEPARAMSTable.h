@@ -43,7 +43,7 @@ public:
   {
     AnyMap key;
     key[0] = SERDEID;
-    int count = deleteByIndex(conn, "SERDE_PARAMS_N49", key);
+    int count = deleteByIndex(conn, getOrderedIndexOn(conn, "SERDE_ID"), key);
     LOG_INFO("Removed " << count << " entries of SERDE_PARAMS for SERDE_ID: " << SERDEID);
   }
 };

@@ -1,0 +1,64 @@
+#!/usr/bin/env python3
+"""Assert on the bulk requests bulk_stub.py recorded. Usage: check.py <scenario> <bulk.jsonl>"""
+import json
+import sys
+
+
+def operations(path):
+    """Each bulk action as (action, _id, doc), in the order ePipe sent them."""
+    ops = []
+    for line in open(path):
+        lines = [l for l in json.loads(line)["body"].split("\n") if l.strip()]
+        i = 0
+        while i < len(lines):
+            action, meta = next(iter(json.loads(lines[i]).items()))
+            doc = None
+            if action != "delete":
+                i += 1
+                doc = json.loads(lines[i])["doc"]
+            ops.append((action, meta["_id"], doc))
+            i += 1
+    return ops
+
+
+def expect(ok, message):
+    print(("PASS " if ok else "FAIL ") + message)
+    return ok
+
+
+def inode_doc(ops, inode_id, **fields):
+    docs = [d for a, i, d in ops if a == "update" and i == inode_id and d.get("doc_type") == "inode"]
+    return any(all(d.get(k) == v for k, v in fields.items()) for d in docs)
+
+
+def fs(ops):
+    xattrs = [d for a, i, d in ops if a == "update" and i == 5 and "xattr" in d]
+    return all([
+        expect(any(i == 3 and d.get("doc_type") == "proj" and d.get("name") == "demo" and d.get("description") == ""
+                   for a, i, d in ops if d), "project doc from ops_log, NULL description as empty string"),
+        expect(any(i == 4 and d.get("doc_type") == "ds" and d.get("dataset_id") == 1001
+                   for a, i, d in ops if d), "dataset doc from ops_log"),
+        expect(inode_doc(ops, 6, name="data.csv", project_id=119, dataset_id=4, user="demo__meb10000"),
+               "log row written before startup indexed by recovery"),
+        expect(inode_doc(ops, 5, name="café.csv", operation=0, size=1234),
+               "Latin-1 file name read back and used as a key"),
+        expect(xattrs == [{"xattr": {"owner_note": {"note": "résumé ✓"}}}], "binary xattr value kept as UTF-8"),
+        expect(inode_doc(ops, 5, operation=2, size=4321, timestamp=3), "update carries the new size"),
+        expect(ops[-1] == ("delete", 5, None), "delete is the last action for the file"),
+    ])
+
+
+def reindex(ops):
+    ids = sorted(i for a, i, d in ops if a == "update" and d.get("doc_type"))
+    return all([
+        expect(ids == [3, 4, 5, 6], "project, dataset and both files reindexed"),
+        expect(any(i == 5 and "xattr" in d for a, i, d in ops if d), "xattr reindexed"),
+    ])
+
+
+def fallback(ops):
+    return expect(inode_doc(ops, 6, project_id=119, dataset_id=4), "dataset resolved to its project through inode_idx")
+
+
+ops = operations(sys.argv[2])
+sys.exit(0 if {"fs": fs, "reindex": reindex, "fallback": fallback}[sys.argv[1]](ops) else 1)

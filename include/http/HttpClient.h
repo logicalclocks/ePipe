@@ -211,7 +211,6 @@ private:
 
       if(data.length() != 0){
         req.body() = data;
-        req.set(http::field::content_length, data.length());
         req.prepare_payload();
       }
 
@@ -282,7 +281,6 @@ private:
 
       if(data.length() != 0){
         req.body() = data;
-        req.set(http::field::content_length, data.length());
         req.prepare_payload();
       }
 

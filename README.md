@@ -2,6 +2,17 @@
 
 ePipe is a metadata system for HopsFS that provides replicated-metadata-as-a-service. The key component of ePipe is a databus that both creates a consistent, correctly-ordered change stream from HopsFS and eventually delivers the stream with low latency (sub-second) to external stores and downstream clients. 
 
+Compatibility
+=============
+
+| Component | Version |
+|-----------|---------|
+| RonDB (NDB API, `libndbclient`) | 26.02 |
+| HopsFS schema (`hops` database) | 3.4.3.x, from `hops-metadata-dal-impl-ndb-enterprise` |
+| Hopsworks schema (`hopsworks` database) | `project`, `dataset` and `ops_log` as in Hopsworks 4 and 5 |
+| Hive metastore (`metastore` database), Hive cleaner only | Hopsworks Hive 3 schema, or Hive 4.1 |
+
+File and app provenance are not supported: HopsFS dropped their tables (`hdfs_file_provenance_log`, `hdfs_file_provenance_xattrs_buffer`, `yarn_app_provenance_log`) in schema 3.2.0.14.
 
 How To build
 ============
@@ -9,26 +20,27 @@ How To build
 Using Docker
 ------------
 
-In this setup, we compile ePipe againt different platforms (ubuntu, centos) using docker containers. Therefore, you will need to have docker installed on your machine.
-
-Clone the ePipe repo, and then build it using docker.
 ```
 git clone https://github.com/logicalclocks/ePipe.git
 cd ePipe
 ./docker-build.sh
 ```
 
-The docker build script will create two docker images _epipe_build_ubuntu_ and _epipe_build_centos_ with their tag set to be the current ePipe version. These images are created based on the corresponding docker files located in _docker/ubuntu_ and _docker/centos_.
-Then, it will run the containers to build the ePipe code for both platforms. The resultant binaries will be found under _builds_ directory.
+The script builds the image _epipe_build_ubuntu_24.04_ from _docker/ubuntu_, tagged with the ePipe version, and builds ePipe in it. The result is _builds/epipe-&lt;version&gt;.tar.gz_:
+
+```
+epipe-0.23.0/bin/epipe
+epipe-0.23.0/lib/libndbclient.so.6.1.0
+epipe-0.23.0/conf/config.ini.template
+```
+
+`bin/epipe` finds `libndbclient` in `../lib`. It needs the system OpenSSL 3 at run time.
 
 **Interactive mode**
 
-You can use the docker interactive mode, to build and test ePipe againt ubuntu or centos depending on the image you use.
-An example of running a docker container with the ubuntu image (_epipe_build_ubuntu_) where we mount the ePipe repo to the container. The script _build.sh_ can then be used to build ePipe. 
-
 ```
 cd ePipe
-docker run --rm -v "$PWD":/usr/epipe:z -w /usr/epipe -it epipe_build_ubuntu:0.18.0 
+docker run --rm -v "$PWD":/usr/epipe:z -w /usr/epipe -it epipe_build_ubuntu_24.04:0.23.0
 epipe@24d10f5aacc3:/usr/epipe$ ./build.sh
 ```
 
@@ -36,23 +48,28 @@ Manual Setup
 ------------
 **Software Required**
 
-For compiling ePipe you will need the following software.
+On Ubuntu 24.04:
 
-* CMake 3.5.0 or higher (3.15.0 is recommended)
-* GCC 7.0 or higher
-* Boost 1.70 or higher 
+```
+apt-get install build-essential cmake libboost-system-dev libboost-date-time-dev \
+  libboost-program-options-dev libboost-thread-dev libboost-log-dev rapidjson-dev libssl-dev
+```
+
+* CMake 3.16 or higher
+* GCC with C++17
+* Boost 1.70 or higher
 * [RapidJson](http://rapidjson.org/) 1.1.0
-* [MySQL Cluster NDB](https://dev.mysql.com/downloads/cluster/)
+* RonDB 26.02, for the NDB API headers and `libndbclient`
 
-Untar the MySQL Cluster binaries in /usr/local/
+Untar RonDB in /usr/local/rondb:
 ```
 cd /usr/local
-wget https://dev.mysql.com/get/Downloads/MySQL-Cluster-7.6/mysql-cluster-gpl-7.6.10-linux-glibc2.12-x86_64.tar.gz
-tar xzvf mysql-cluster-gpl-7.6.10-linux-glibc2.12-x86_64.tar.gz
-ln -s mysql-cluster-gpl-7.6.10-linux-glibc2.12-x86_64 mysql
+wget https://repo.hops.works/master/rondb-26.02.18-linux-glibc2.28-x86_64.tar.gz
+tar xzf rondb-26.02.18-linux-glibc2.28-x86_64.tar.gz
+mv rondb-26.02.18-linux-glibc2.28-x86_64 rondb
 ```
 
-Clone the ePipe repo, and then build it.
+Build ePipe; pass `-DNDB_DIR=<dir>` to cmake for RonDB elsewhere.
 ```
 git clone https://github.com/logicalclocks/ePipe.git
 cd ePipe
@@ -77,4 +94,9 @@ A description of the allowed configuration parameters can be found in the config
 ./ePipe -d
 ```
 
-ePipe is installed as part of the Hopsworks platform as specified by the [epipe-chef](https://github.com/logicalclocks/epipe-chef) cookbook
+ePipe takes one API node slot in the RonDB cluster.
+
+How To Test
+============
+
+`tests/integration/run.sh` runs ePipe against a local RonDB cluster; see [tests/integration/README.md](tests/integration/README.md).

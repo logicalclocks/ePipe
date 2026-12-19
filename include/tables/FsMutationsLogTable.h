@@ -250,7 +250,7 @@ public:
     row.mPk1 = value[3]->int64_value();
     row.mPk2 = value[4]->int64_value();
     row.mPk3 = get_string(value[5]);
-    row.mOperation = static_cast<FsOpType> (value[6]->int8_value());
+    row.mOperation = static_cast<FsOpType> (value[6]->short_value());
     row.mInodePartitionId = value[7]->int64_value();
     row.mInodeParentId = value[8]->int64_value();
     row.mInodeName = get_string(value[9]);

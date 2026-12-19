@@ -49,7 +49,7 @@ public:
   {
     AnyMap key;
     key[0] = SCHEMAID;
-    int count = deleteByIndex(conn, "SIIndex", key);
+    int count = deleteByIndex(conn, getOrderedIndexOn(conn, "SCHEMA_ID"), key);
     LOG_INFO("Removed " << count << " entries of SCHEMA_VERSION for SCHEMA_ID: " << SCHEMAID);
   }
 
@@ -57,7 +57,7 @@ public:
   {
     AnyMap key;
     key[1] = SERDEID;
-    int count = deleteByIndex(conn, "SERDEIDIndex", key);
+    int count = deleteByIndex(conn, getOrderedIndexOn(conn, "SERDE_ID"), key);
     LOG_INFO("Removed " << count << " entries of SCHEMA_VERSION for SERDE_ID: " << SERDEID);
   }
 
@@ -65,7 +65,7 @@ public:
   {
     AnyMap key;
     key[2] = CDID;
-    int count = deleteByIndex(conn, "CDIDIndex", key);
+    int count = deleteByIndex(conn, getOrderedIndexOn(conn, "CD_ID"), key);
     LOG_INFO("Removed " << count << " entries of SCHEMA_VERSION for CD_ID: " << CDID);
   }
 };
