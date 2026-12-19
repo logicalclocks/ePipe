@@ -48,6 +48,12 @@ struct HttpResponse{
   std::string mResponse;
 };
 
+// A host name is resolved on every connection: Consul names point at pod IPs, which change.
+struct HttpAddress{
+  std::string mHost;
+  std::string mPort;
+};
+
 struct HttpClientConfig{
   std::string mAddresses;
   bool mSSLEnabled;
@@ -65,8 +71,8 @@ struct HttpClientConfig{
     return authorization;
   }
 
-  std::vector<tcp::endpoint> getElasticEndpoints() const {
-    std::vector<tcp::endpoint> _endpoints;
+  std::vector<HttpAddress> getElasticEndpoints() const {
+    std::vector<HttpAddress> _endpoints;
     std::vector<std::string> _addresVsc;
     boost::split(_addresVsc, mAddresses, boost::is_any_of(","));
     auto now = std::chrono::high_resolution_clock::now();
@@ -86,19 +92,12 @@ struct HttpClientConfig{
   }
 
 private:
-  tcp::endpoint getEndpointIfValid(const std::string addr) const{
-    tcp::endpoint _endpoint;
-    try {
-      auto const i = addr.find(":");
-      auto const ip = addr.substr(0, i);
-      auto const port = static_cast<unsigned short>(std::atoi(
-          addr.substr(i + 1, addr.length()).c_str()));
-      _endpoint = {net::ip::make_address(ip), port};
-    } catch(const boost::system::system_error & ex){
-      LOG_FATAL("error in http address format [" << addr << "]"
-                                                 << " only ips allowed : " <<  ex.code() << " " << ex.what());
+  HttpAddress getEndpointIfValid(const std::string addr) const{
+    auto const i = addr.rfind(":");
+    if (i == std::string::npos || i == 0 || std::atoi(addr.substr(i + 1).c_str()) <= 0) {
+      LOG_FATAL("error in http address format [" << addr << "], expected host:port");
     }
-    return _endpoint;
+    return {addr.substr(0, i), addr.substr(i + 1)};
   }
 
   std::string encode64(const std::string &val) {
@@ -137,15 +136,15 @@ public:
     return request(http::verb::delete_, target);
   }
 private:
-  std::vector<tcp::endpoint> mEndpoints;
+  std::vector<HttpAddress> mEndpoints;
   HttpClientConfig mConfig;
   unsigned long mRoundRobinIndex;
 
-  tcp::endpoint& getEndpoint(){
+  HttpAddress& getEndpoint(){
     return mEndpoints[mRoundRobinIndex];
   }
 
-  tcp::endpoint& getAnotherEndpoint(){
+  HttpAddress& getAnotherEndpoint(){
     if(mRoundRobinIndex == (mEndpoints.size() - 1)){
       mRoundRobinIndex = 0;
     } else{
@@ -161,7 +160,7 @@ private:
 
   HttpResponse request(http::verb verb, std::string
   target, std::string data){
-    tcp::endpoint endpoint = getEndpoint();
+    HttpAddress endpoint = getEndpoint();
     unsigned long count = 1;
     HttpResponse response;
     do{
@@ -176,9 +175,9 @@ private:
     return response;
   }
 
-  HttpResponse request(tcp::endpoint& endpoint, http::verb verb, std::string
+  HttpResponse request(HttpAddress& endpoint, http::verb verb, std::string
   target, std::string data){
-    LOG_INFO(verb << " "<< endpoint.address().to_string() << target);
+    LOG_INFO(verb << " "<< endpoint.mHost << target);
     if(mConfig.mSSLEnabled){
       return request_with_ssl(endpoint, verb, target, data);
     }else{
@@ -186,7 +185,7 @@ private:
     }
   }
 
-  HttpResponse request_no_ssl(tcp::endpoint& endpoint, http::verb verb,
+  HttpResponse request_no_ssl(HttpAddress& endpoint, http::verb verb,
       std::string target, std::string data){
 
     std::string responseBody;
@@ -198,10 +197,11 @@ private:
       net::io_context ioc;
       beast::tcp_stream stream(ioc);
 
-      stream.connect(endpoint);
+      tcp::resolver resolver(ioc);
+      stream.connect(resolver.resolve(endpoint.mHost, endpoint.mPort));
 
       http::request<http::string_body> req{verb, target, 11};
-      req.set(http::field::host, endpoint.address().to_string());
+      req.set(http::field::host, endpoint.mHost);
       req.set(http::field::user_agent, BOOST_BEAST_VERSION_STRING);
       req.set(http::field::content_type, "application/json");
 
@@ -241,7 +241,7 @@ private:
     return {succeed, code, responseBody};
   }
 
-  HttpResponse request_with_ssl(tcp::endpoint& endpoint, http::verb verb, std::string
+  HttpResponse request_with_ssl(HttpAddress& endpoint, http::verb verb, std::string
   target, std::string data){
 
     std::string responseBody;
@@ -260,18 +260,18 @@ private:
       beast::ssl_stream<beast::tcp_stream> stream(ioc, ctx);
 
       // Set SNI Hostname (many hosts need this to handshake successfully)
-      if(! SSL_set_tlsext_host_name(stream.native_handle(), endpoint.address
-      ().to_string().c_str()))
+      if(! SSL_set_tlsext_host_name(stream.native_handle(), endpoint.mHost.c_str()))
       {
         beast::error_code ec{-1, net::error::get_ssl_category()};
         throw beast::system_error{ec};
       }
 
-      beast::get_lowest_layer(stream).connect(endpoint);
+      tcp::resolver resolver(ioc);
+      beast::get_lowest_layer(stream).connect(resolver.resolve(endpoint.mHost, endpoint.mPort));
       stream.handshake(ssl::stream_base::client);
 
       http::request<http::string_body> req{verb, target, 11};
-      req.set(http::field::host, endpoint.address().to_string());
+      req.set(http::field::host, endpoint.mHost);
       req.set(http::field::user_agent, BOOST_BEAST_VERSION_STRING);
       req.set(http::field::content_type, "application/json");
 

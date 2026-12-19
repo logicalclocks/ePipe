@@ -18,6 +18,7 @@
  */
 
 #include "Notifier.h"
+#include <boost/algorithm/string/case_conv.hpp>
 #include <boost/program_options.hpp>
 #include "Version.h"
 #include "Reindexer.h"
@@ -94,7 +95,7 @@ int main(int argc, char** argv) {
          "WAIT_TIME BATCH_SIZE NUM_READERS")
          ("elastic_addr",
          po::value<std::string>(&elastic_addr)->default_value(elastic_addr),
-         "ip and port of the elasticsearch server")
+         "host:port of the OpenSearch servers, comma separated")
         ("hopsworks", po::value<bool>(&hopsworks)->default_value(hopsworks),
          "enable or disable hopsworks")
         ("hivecleaner",
@@ -134,7 +135,7 @@ int main(int argc, char** argv) {
         ("log_rotation_size", po::value<int>(&log_rotation_size)->default_value(log_rotation_size),
          "log rotation size in bytes.")
         ("log_dir", po::value<std::string>(&log_dir)->default_value(log_dir),
-         "log directory.")
+         "log directory; empty logs to stdout.")
         ("log_max_files", po::value<int>(&log_max_files)->default_value(log_max_files),
          "max number of log files to keep.");
 
@@ -158,6 +159,18 @@ int main(int argc, char** argv) {
            << "." << EPIPE_VERSION_BUILD << std::endl;
       return EXIT_SUCCESS;
     }
+
+    // EPIPE_<OPTION> overrides the config file, so a container can take a
+    // secret such as EPIPE_PASSWORD from its environment. Other EPIPE_ names,
+    // such as the ones Kubernetes sets for a Service called epipe-*, are skipped.
+    po::store(po::parse_environment(fileOptions, [&fileOptions](const std::string& name) -> std::string {
+      const std::string prefix = "EPIPE_";
+      if (name.compare(0, prefix.size(), prefix) != 0) {
+        return "";
+      }
+      std::string option = boost::algorithm::to_lower_copy(name.substr(prefix.size()));
+      return fileOptions.find_nothrow(option, false) != nullptr ? option : "";
+    }), vm);
 
     if (vm.count("config")) {
       std::ifstream ifs(vm["config"].as<std::string>().c_str());

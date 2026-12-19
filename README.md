@@ -26,7 +26,7 @@ cd ePipe
 ./docker-build.sh
 ```
 
-The script builds the image _epipe_build_ubuntu_24.04_ from _docker/ubuntu_, tagged with the ePipe version, and builds ePipe in it. The result is _builds/epipe-&lt;version&gt;.tar.gz_:
+The script builds the image _epipe_build_ubuntu_24.04_ from the `build-env` stage of the _Dockerfile_, tagged with the ePipe version, and builds ePipe in it. The result is _builds/epipe-&lt;version&gt;.tar.gz_:
 
 ```
 epipe-0.23.0/bin/epipe
@@ -43,6 +43,15 @@ cd ePipe
 docker run --rm -v "$PWD":/usr/epipe:z -w /usr/epipe -it epipe_build_ubuntu_24.04:0.23.0
 epipe@24d10f5aacc3:/usr/epipe$ ./build.sh
 ```
+
+Container image
+---------------
+
+```
+docker build -t epipe:0.23.0 .
+```
+
+The image runs `/epipe/bin/epipe -c /epipe/conf/config.ini` as uid 1000; mount the configuration there. The Hopsworks Helm chart deploys it as the `epipe` subchart.
 
 Manual Setup
 ------------

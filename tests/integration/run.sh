@@ -55,8 +55,8 @@ start_epipe() {
     echo "poll_maxTimeToWait = 1000"
     echo "recovery = true"
     echo "log_level = 1"
-    echo "log_dir = $WORK/logs/$name"
-    echo "elastic_addr = 127.0.0.1:$STUB_PORT"
+    printf '%s\n' "$@" | grep -q '^log_dir' || echo "log_dir = $WORK/logs/$name"
+    printf '%s\n' "$@" | grep -q '^elastic_addr' || echo "elastic_addr = 127.0.0.1:$STUB_PORT"
     echo "ewait_time = 500"
     echo "stats = false"
     printf '%s\n' "$@"
@@ -150,7 +150,12 @@ python3 -I "$HERE/bulk_stub.py" "$STUB_PORT" "$WORK/bulk.jsonl" &
 STUB_PID=$!
 
 echo "== Scenario fs: hdfs_metadata_log and ops_log"
-start_epipe fs "hopsworks = true" "hivecleaner = false" "fs_mutations_tu = 500" "fs_mutations_tu = 5" "fs_mutations_tu = 2"
+# As in a pod: OpenSearch by host name, the password from the environment, the log on stdout,
+# and an EPIPE_ variable of the kind Kubernetes sets for a Service, which ePipe must ignore.
+export EPIPE_PASSWORD=s3cret EPIPE_METRICS_SERVICE_HOST=10.0.0.1
+start_epipe fs "hopsworks = true" "hivecleaner = false" "fs_mutations_tu = 500" "fs_mutations_tu = 5" "fs_mutations_tu = 2" \
+  "elastic_addr = localhost:$STUB_PORT" "username = epipe" "log_dir ="
+unset EPIPE_PASSWORD EPIPE_METRICS_SERVICE_HOST
 sql hopsworks -e "
 INSERT INTO ops_log (op_id, op_on, op_type, project_id, dataset_id, inode_id) VALUES (119, 1, 0, 119, 3, 3), (1001, 0, 0, 119, 4, 4);"
 wait_for "select count(*) from hopsworks.ops_log" 0 "ops_log consumed"
@@ -176,6 +181,11 @@ wait_for "select count(*) from hops.hdfs_metadata_log" 0 "delete consumed"
 sleep 1
 stop_epipe
 python3 -I "$HERE/check.py" fs "$WORK/bulk.jsonl" || FAILED=1
+if grep -q "ePipe started" "$WORK/logs/fs.out"; then
+  echo "PASS empty log_dir logs to stdout"
+else
+  echo "FAIL empty log_dir did not log to stdout"; FAILED=1
+fi
 
 echo "== Scenario reindex"
 : > "$WORK/bulk.jsonl"

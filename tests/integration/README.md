@@ -6,7 +6,7 @@ the OpenSearch bulk API and records what ePipe sends.
 
 | Scenario | Checks |
 |----------|--------|
-| `fs` | `ops_log` project and dataset docs; `hdfs_metadata_log` add, xattr add, update and delete; startup recovery of a log row written while ePipe was down; Latin-1 file names; binary xattr values |
+| `fs` | `ops_log` project and dataset docs; `hdfs_metadata_log` add, xattr add, update and delete; startup recovery of a log row written while ePipe was down; Latin-1 file names; binary xattr values; configured as in a pod, with OpenSearch by host name, the password from `EPIPE_PASSWORD` and the log on stdout |
 | `reindex` | `reindex = true` indexes the project, dataset, files and xattrs |
 | `fallback` | inode lookups by id fall back to `inode_idx` when `inode_id_unique` is missing |
 | `hive3` | the Hive cleaner removes the rows a dropped table leaves behind in the Hopsworks Hive 3 metastore schema |

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Assert on the bulk requests bulk_stub.py recorded. Usage: check.py <scenario> <bulk.jsonl>"""
+import base64
 import json
 import sys
 
@@ -33,7 +34,10 @@ def inode_doc(ops, inode_id, **fields):
 
 def fs(ops):
     xattrs = [d for a, i, d in ops if a == "update" and i == 5 and "xattr" in d]
+    auth = {json.loads(l).get("authorization") for l in open(sys.argv[2])}
     return all([
+        expect(auth == {"Basic " + base64.b64encode(b"epipe:s3cret").decode()},
+               "every request authenticated with the password from EPIPE_PASSWORD"),
         expect(any(i == 3 and d.get("doc_type") == "proj" and d.get("name") == "demo" and d.get("description") == ""
                    for a, i, d in ops if d), "project doc from ops_log, NULL description as empty string"),
         expect(any(i == 4 and d.get("doc_type") == "ds" and d.get("dataset_id") == 1001

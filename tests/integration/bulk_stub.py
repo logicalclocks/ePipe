@@ -23,7 +23,8 @@ class Handler(BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length", 0))
         body = self.rfile.read(n).decode()
         with open(OUT, "a") as f:
-            f.write(json.dumps({"method": "POST", "path": self.path, "body": body}) + "\n")
+            f.write(json.dumps({"method": "POST", "path": self.path, "body": body,
+                                "authorization": self.headers.get("Authorization")}) + "\n")
         self._reply({"took": 1, "errors": False, "items": []})
 
     do_PUT = do_POST
