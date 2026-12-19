@@ -39,6 +39,29 @@ def connect():
     return pymysql.connect(read_default_file="/root/my.cnf", database="hops", autocommit=True)
 
 
+class Cursor:
+    """A cursor that reconnects after an error, so a run outlives a RonDB outage."""
+
+    def __init__(self):
+        self.cur = None
+        self.errors = 0
+
+    def run(self, fn):
+        """fn(cursor); returns False, after a pause, when the statement failed."""
+        try:
+            if self.cur is None:
+                self.cur = connect().cursor()
+            fn(self.cur)
+            return True
+        except pymysql.err.MySQLError as e:
+            self.errors += 1
+            if self.errors == 1 or self.errors % 50 == 0:
+                print("statement failed (%d so far): %s" % (self.errors, e), file=sys.stderr, flush=True)
+            self.cur = None
+            time.sleep(0.5)
+            return False
+
+
 def week_start_ms():
     now = datetime.datetime.now(datetime.timezone.utc)
     start = (now - datetime.timedelta(days=now.weekday())).replace(hour=0, minute=0, second=0, microsecond=0)
@@ -126,12 +149,18 @@ class Poller(threading.Thread):
         self.poll_ms = []
 
     def run(self):
-        cur = connect().cursor()
+        db = Cursor()
         while not self.stopped.is_set():
             t0 = time.time()
-            cur.execute("SELECT logical_time, COUNT(*) FROM hdfs_metadata_log WHERE logical_time >= %s"
-                        " GROUP BY logical_time", (self.min_logical,))
-            self.ledger.observe(t0, dict(cur.fetchall()))
+            counts = {}
+
+            def query(cur):
+                cur.execute("SELECT logical_time, COUNT(*) FROM hdfs_metadata_log WHERE logical_time >= %s"
+                            " GROUP BY logical_time", (self.min_logical,))
+                counts.update(cur.fetchall())
+            if not db.run(query):
+                continue
+            self.ledger.observe(t0, counts)
             self.poll_ms.append((time.time() - t0) * 1000)
             rest = self.interval - (time.time() - t0)
             if rest > 0:
@@ -240,7 +269,8 @@ def emit(obj):
     print(json.dumps(obj), flush=True)
 
 
-def write_rate(cur, files, clock, ledger, rate, seconds, tag, tick):
+def write_rate(db, files, clock, ledger, rate, seconds, tag, tick):
+    """Writes rate rows a second for seconds. A write that fails is dropped, not retried."""
     start, acc, k, inserted, late = time.time(), 0.0, 0, 0, 0
     while True:
         target = start + k * tick
@@ -256,9 +286,10 @@ def write_rate(cur, files, clock, ledger, rate, seconds, tag, tick):
         acc -= n
         if n:
             logical = clock.next()
-            cur.executemany(INSERT, files.rows(n, logical))
-            ledger.add(logical, n, time.time(), tag)
-            inserted += n
+            rows = files.rows(n, logical)
+            if db.run(lambda cur: cur.executemany(INSERT, rows)):
+                ledger.add(logical, n, time.time(), tag)
+                inserted += n
         k += 1
     return inserted, late, time.time() - start
 
@@ -362,7 +393,8 @@ def main():
                 prober.tag = tag
             m0 = scrape(a.metrics_url)
             start = time.time()
-            inserted, late, took = write_rate(cur, files, clock, ledger, rate, a.step_seconds, tag, a.tick)
+            writer = Cursor()
+            inserted, late, took = write_rate(writer, files, clock, ledger, rate, a.step_seconds, tag, a.tick)
             end = time.time()
             metrics = scrape(a.metrics_url)
             if prober:
@@ -374,7 +406,7 @@ def main():
             ok = stats["pending_growth_per_s"] is not None and stats["pending_growth_per_s"] < max(0.05 * rate, 1) \
                 and drain is not None and drain < 30
             emit({"label": a.label, "mode": "ladder", "rate": rate, "offered_per_s": round(inserted / took, 1),
-                  "late_ticks": late, "start": round(start, 3), "end": round(end, 3), **stats,
+                  "late_ticks": late, "failed_writes": writer.errors, "start": round(start, 3), "end": round(end, 3), **stats,
                   "drain_s": None if drain is None else round(drain, 1), "keeps_up": ok,
                   "probe_search_ms": percentiles([(l, 1) for l in probes]) if probes else None,
                   "epipe_metrics": metrics, "poll_ms_p50": round(sorted(poller.poll_ms)[len(poller.poll_ms) // 2], 1)})
