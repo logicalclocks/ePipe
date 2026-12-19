@@ -185,6 +185,16 @@ private:
     }
   }
 
+  // A bulk response lists every item of its request, so a large request outgrows Beast's
+  // default 8 MB response body limit.
+  template<class Stream>
+  static http::response<http::dynamic_body> read_response(Stream& stream, beast::flat_buffer& buffer){
+    http::response_parser<http::dynamic_body> parser;
+    parser.body_limit(boost::none);
+    http::read(stream, buffer, parser);
+    return parser.release();
+  }
+
   HttpResponse request_no_ssl(HttpAddress& endpoint, http::verb verb,
       std::string target, std::string data){
 
@@ -218,9 +228,7 @@ private:
 
       beast::flat_buffer buffer;
 
-      http::response<http::dynamic_body> response;
-
-      http::read(stream, buffer, response);
+      http::response<http::dynamic_body> response = read_response(stream, buffer);
 
       responseBody = beast::buffers_to_string(response.body().data());
       code = response.result_int();
@@ -288,9 +296,7 @@ private:
 
       beast::flat_buffer buffer;
 
-      http::response<http::dynamic_body> response;
-
-      http::read(stream, buffer, response);
+      http::response<http::dynamic_body> response = read_response(stream, buffer);
 
       responseBody = beast::buffers_to_string(response.body().data());
       code = response.result_int();

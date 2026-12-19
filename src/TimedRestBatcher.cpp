@@ -57,15 +57,21 @@ void TimedRestBatcher::run() {
     mToProcess->push_back(msg);
     mToProcessLength += msg.mJSONLength;
     mToProcessEvents += msg.mEvents.size();
+    bool full = mToProcessLength >= mBatchSize;
     mLock.unlock();
 
-    if (mToProcessLength >= mBatchSize && !mTimerProcessing) {
+    // Sends on size even while the timer sends: this thread then waits in processBatch instead of
+    // taking more bulks, which keeps a request, and the log rows one transaction deletes, near mBatchSize.
+    if (full) {
       processBatch();
     }
   }
 }
 
 void TimedRestBatcher::processBatch() {
+  // The timer thread and run() both send. One request at a time: a subclass removes the log rows
+  // of a request through Ndb objects that one thread at a time may use.
+  boost::lock_guard<boost::mutex> sending(mSendLock);
   if (mToProcessLength > 0) {
     LOG_DEBUG("Process Bulk JSONs [" << mToProcessLength << "]");
 

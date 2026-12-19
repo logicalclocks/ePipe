@@ -20,7 +20,7 @@
 #include "Batcher.h"
 
 Batcher::Batcher(const int time_to_wait, const int batch_size)
-: mBatchSize(batch_size), mTimerProcessing(false), mTimeToWait(time_to_wait),
+: mBatchSize(batch_size), mTimeToWait(time_to_wait),
 mStarted(false), mFirstTimer(true), mScheduleShutdown(false), mShutdownTimer(false) {
   srand(time(NULL));
 }
@@ -81,9 +81,7 @@ void Batcher::resetTimer() {
 
 void Batcher::timerExpired(const boost::system::error_code& e) {
   if (e) return;
-  mTimerProcessing = true;
   processBatch();
-  mTimerProcessing = false;
   if(mScheduleShutdown){
     mShutdownTimer = true;
   }

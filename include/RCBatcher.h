@@ -69,9 +69,12 @@ void RCBatcher<DataRow, Conn>::run() {
     mLock.lock();
     mOperations->push_back(row);
     mCurrentCount++;
+    bool full = mCurrentCount >= mBatchSize;
     mLock.unlock();
 
-    if (mCurrentCount == mBatchSize && !mTimerProcessing) {
+    // Flushes on size even while the timer flushes: during recovery rows arrive far faster than
+    // one timer period, and a batch left to grow becomes one bulk request of the whole backlog.
+    if (full) {
       resetTimer();
       processBatch();
     }
@@ -80,17 +83,17 @@ void RCBatcher<DataRow, Conn>::run() {
 
 template<typename DataRow, typename Conn>
 void RCBatcher<DataRow, Conn>::processBatch() {
-  if (mCurrentCount > 0) {
-    LOG_DEBUG("process batch");
-
-    mLock.lock();
-    std::vector<DataRow>* added_deleted_batch = mOperations;
-    mOperations = new std::vector<DataRow>();
-    mCurrentCount = 0;
-    mLock.unlock();
-
-    mNdbDataReaders->processBatch(added_deleted_batch);
+  // The timer thread and run() both get here. Checking and handing over under one lock means
+  // neither submits an empty batch, and batches reach the readers in the order they were taken.
+  boost::lock_guard<boost::mutex> guard(mLock);
+  if (mCurrentCount == 0) {
+    return;
   }
+  LOG_DEBUG("process batch");
+  std::vector<DataRow>* added_deleted_batch = mOperations;
+  mOperations = new std::vector<DataRow>();
+  mCurrentCount = 0;
+  mNdbDataReaders->processBatch(added_deleted_batch);
 }
 #endif /* RCBATCHER_H */
 

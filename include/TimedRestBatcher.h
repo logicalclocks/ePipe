@@ -231,6 +231,7 @@ private:
   std::vector<eBulk>* mToProcess;
   int mToProcessLength;
   boost::mutex mLock;
+  boost::mutex mSendLock;
   bool mShutdown;
   HttpClient mHttpClient;
   int mToProcessEvents;
