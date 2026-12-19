@@ -1,0 +1,143 @@
+/*
+ * This file is part of ePipe
+ * Copyright (C) 2026, Hopsworks AB. All rights reserved
+ *
+ * This program is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU General Public License
+ * as published by the Free Software Foundation; either version 2
+ * of the License, or (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program; if not, write to the Free Software
+ * Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
+ */
+
+#ifndef SEARCHINDEX_H
+#define SEARCHINDEX_H
+
+#include "http/HttpClient.h"
+#include <rapidjson/document.h>
+#include <rapidjson/stringbuffer.h>
+#include <rapidjson/writer.h>
+#include <algorithm>
+#include <initializer_list>
+
+/*
+ * The search index as a whole. The _meta of its mapping records the HopsFS file system it was
+ * built from. Every call waits for OpenSearch while it is unreachable, and exits on an answer
+ * other than the ones it expects, such as a permission ePipe's user lacks.
+ */
+class SearchIndex {
+public:
+  SearchIndex(const HttpClientConfig& config, const std::string& index)
+  : mClient(config), mIndex(index) {
+  }
+
+  const std::string& getName() const {
+    return mIndex;
+  }
+
+  // The block pool id of the HopsFS the index was built from; none for a missing or unmarked index.
+  boost::optional<std::string> getBuiltFrom() {
+    rapidjson::Document meta = getMeta();
+    if (meta.IsObject() && meta.HasMember(META_KEY) && meta[META_KEY].IsObject()
+        && meta[META_KEY].HasMember(BLOCK_POOL) && meta[META_KEY][BLOCK_POOL].IsString()) {
+      return std::string(meta[META_KEY][BLOCK_POOL].GetString());
+    }
+    return boost::none;
+  }
+
+  // Creates the index if it is missing, and keeps what else its _meta holds.
+  void setBuiltFrom(const std::string& blockPoolId) {
+    rapidjson::Document meta = getMeta();
+    if (meta.IsNull()) {
+      create();
+    }
+    if (!meta.IsObject()) {
+      meta.SetObject();
+    }
+    rapidjson::Document::AllocatorType& allocator = meta.GetAllocator();
+    rapidjson::Value epipe(rapidjson::kObjectType);
+    epipe.AddMember(rapidjson::StringRef(BLOCK_POOL), rapidjson::Value(blockPoolId.c_str(), allocator), allocator);
+    meta.RemoveMember(META_KEY);
+    meta.AddMember(rapidjson::StringRef(META_KEY), epipe, allocator);
+
+    rapidjson::Document mapping(rapidjson::kObjectType);
+    mapping.AddMember("_meta", rapidjson::Value(meta, mapping.GetAllocator()), mapping.GetAllocator());
+    send(http::verb::put, "/" + mIndex + "/_mapping", toJson(mapping), {200});
+  }
+
+  // Deletes the index and creates it again from its template, empty and unmarked.
+  void recreate() {
+    send(http::verb::delete_, "/" + mIndex, "", {200, 404});
+    create();
+  }
+
+private:
+  static constexpr const char* META_KEY = "epipe";
+  static constexpr const char* BLOCK_POOL = "hopsfs_block_pool";
+
+  HttpClient mClient;
+  const std::string mIndex;
+
+  // The _meta of the index's mapping: null when the index is missing, an object otherwise.
+  rapidjson::Document getMeta() {
+    rapidjson::Document meta;
+    HttpResponse response = send(http::verb::get, "/" + mIndex + "/_mapping", "", {200, 404});
+    if (response.mCode == 404) {
+      return meta;
+    }
+    rapidjson::Document mappings;
+    mappings.Parse(response.mResponse.c_str());
+    meta.SetObject();
+    // Keyed by the index's name, or by the name of the index behind an alias.
+    if (mappings.HasParseError() || !mappings.IsObject() || mappings.MemberCount() == 0) {
+      LOG_FATAL("OpenSearch answered the mapping of " << mIndex << " with " << response.mResponse);
+    }
+    const rapidjson::Value& index = mappings.MemberBegin()->value;
+    if (index.HasMember("mappings") && index["mappings"].HasMember("_meta") && index["mappings"]["_meta"].IsObject()) {
+      meta.CopyFrom(index["mappings"]["_meta"], meta.GetAllocator());
+    }
+    return meta;
+  }
+
+  void create() {
+    HttpResponse response = send(http::verb::put, "/" + mIndex, "", {200, 400});
+    if (response.mCode == 400 && response.mResponse.find("resource_already_exists_exception") == std::string::npos) {
+      LOG_FATAL("OpenSearch refused to create " << mIndex << ": " << response.mResponse);
+    }
+  }
+
+  HttpResponse send(http::verb verb, const std::string& target, const std::string& body,
+      std::initializer_list<unsigned int> expected) {
+    for (int attempt = 1;; attempt++) {
+      HttpResponse response = mClient.send(verb, target, body);
+      if (response.mSuccess && std::find(expected.begin(), expected.end(), response.mCode) != expected.end()) {
+        return response;
+      }
+      if (response.mSuccess && response.mCode < 500 && response.mCode != 429) {
+        LOG_FATAL("OpenSearch answered " << verb << " " << target << " with " << response.mCode << ": "
+                  << response.mResponse);
+      }
+      if (attempt == 1 || attempt % 20 == 0) {
+        LOG_WARN(verb << " " << target << " waits for OpenSearch, attempt " << attempt << ": "
+                 << (response.mSuccess ? std::to_string(response.mCode) + " " + response.mResponse : "unreachable"));
+      }
+      boost::this_thread::sleep(boost::posix_time::milliseconds(std::min(5000, 100 << std::min(attempt, 6))));
+    }
+  }
+
+  static std::string toJson(const rapidjson::Value& value) {
+    rapidjson::StringBuffer buffer;
+    rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
+    value.Accept(writer);
+    return buffer.GetString();
+  }
+};
+
+#endif /* SEARCHINDEX_H */

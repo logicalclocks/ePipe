@@ -101,12 +101,9 @@ protected:
   std::vector<TableRow> doRead(Ndb* connection, std::string index, AnyMap& anys);
   std::vector<TableRow> doRead(Ndb* connection, std::string index, AnyMap& anys, boost::optional<Int64> partitionId);
   std::vector<TableRow> doReadByUniqueIndex(Ndb* connection, std::string index, AnyMap& anys);
-  bool rowsExists(Ndb* connection, std::string index, AnyMap& anys);
 
   void doDelete(Any any);
   void doDelete(AnyMap& any);
-  int deleteByIndex(Ndb* connection, std::string index, AnyMap& anys);
-  int deleteByIndex(Ndb* connection, std::string index, AnyMap& anys, boost::optional<Int64> partitionId);
 
   void getAll(Ndb* connection, std::string index);
   void setReadEpoch(bool readEpoch);
@@ -385,57 +382,6 @@ std::vector<TableRow> DBTable<TableRow>::doReadByUniqueIndex(Ndb* connection, st
   }
   close();
   return results;
-}
-
-template<typename TableRow>
-int DBTable<TableRow>::deleteByIndex(Ndb* connection, std::string index, AnyMap& any) {
-  return deleteByIndex(connection, index, any, boost::none);
-}
-
-template<typename TableRow>
-int DBTable<TableRow>::deleteByIndex(Ndb* connection, std::string index, AnyMap& any, boost::optional<Int64> partitionId) {
-  TransactionGuard guard(this);
-  start(connection, partitionId);
-  LOG_INFO(getName() << " -- deleteByIndex with index : " << index);
-  mIndex = getIndex(mDatabase, index);
-  NdbIndexScanOperation* operation = getNdbIndexScanOperation(mCurrentTransaction, mIndex);
-  operation->readTuples(NdbOperation::LM_Exclusive);
-  mCurrentOperation = operation;
-  applyConditionOnOperation(operation, any);
-  executeTransaction(mCurrentTransaction, NdbTransaction::NoCommit);
-
-  int count = 0;
-  while(nextScanRow(operation, true)) // Outer loop for each batch of rows
-  {
-    do
-    {
-      operation->deleteCurrentTuple(); // Inner loop for each row within batch
-      count++;
-    } while(nextScanRow(operation, false));
-    executeTransaction(mCurrentTransaction, NdbTransaction::NoCommit); // When no more rows in batch, exeute all defined deletes
-  }
-
-  executeTransaction(mCurrentTransaction, NdbTransaction::Commit);
-  close();
-  return count;
-}
-
-template<typename TableRow>
-bool DBTable<TableRow>::rowsExists(Ndb* connection, std::string index,
-    AnyMap& any){
-  TransactionGuard guard(this);
-  start(connection);
-  LOG_DEBUG(getName() << " -- hasResults with index : " << index);
-  mIndex = getIndex(mDatabase, index);
-  NdbIndexScanOperation* operation = getNdbIndexScanOperation(mCurrentTransaction, mIndex);
-  operation->readTuples(NdbOperation::LM_CommittedRead);
-  mCurrentOperation = operation;
-  applyConditionOnOperation(operation, any);
-  mCurrentRow = getColumnValues(mCurrentOperation);
-  executeTransaction(mCurrentTransaction, NdbTransaction::Commit);
-  bool hasMoreRows = nextScanRow(operation, true);
-  close();
-  return hasMoreRows;
 }
 
 template<typename TableRow>

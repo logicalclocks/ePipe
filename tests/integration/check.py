@@ -101,6 +101,10 @@ def restart(ops):
                   "updates before the failure and after RonDB came back indexed")
 
 
+def initial(ops):
+    return expect(inode_doc(ops, 1003, size=1003, timestamp=300), "update written after the restore indexed")
+
+
 ops = operations(sys.argv[2])
 sys.exit(0 if {"fs": fs, "reindex": reindex, "fallback": fallback, "backlog": backlog, "lost": lost,
-               "restart": restart}[sys.argv[1]](ops) else 1)
+               "restart": restart, "initial": initial}[sys.argv[1]](ops) else 1)

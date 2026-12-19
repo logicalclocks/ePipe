@@ -1,15 +1,13 @@
 # ePipe Configurations
 
+# rebuild the index at start unless it was built from the HopsFS that RonDB holds
 reindex = false
-# possible values [project, all]
-reindex_of = all
 
 # general configuration
 
 connection = 127.0.0.1:1186
 database = hops
 meta_database = hopsworks
-hive_meta_database = metastore
 poll_maxTimeToWait = 2000
 lru_cap = 10000
 recovery = false
@@ -28,9 +26,6 @@ barrier = 0
 
 # hopsworks
 hopsworks = false
-
-# hiveCleaner: only for a metastore upgraded from the Hopsworks Hive 3 schema
-hivecleaner = false
 
 # Watch Units, uncomment to enable
 

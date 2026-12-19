@@ -19,19 +19,20 @@
 
 #ifndef REINDEXER_H
 #define REINDEXER_H
-#include "ClusterConnectionBase.h"
 #include "ProjectsElasticSearch.h"
 
-class Reindexer : public ClusterConnectionBase {
+// Writes a document for every project, indexed dataset and file in it into an empty index.
+class Reindexer {
 public:
-  Reindexer(const char* connection_string, const char* database_name,
-          const char* meta_database_name, const char* hive_meta_database_name,
+  Reindexer(Ndb* hops_connection, Ndb* hopsworks_connection,
           const HttpClientConfig elastic_client_config, const std::string search_index, int
           elastic_batch_size, int elastic_issue_time, int lru_cap);
   virtual ~Reindexer();
 
   void run();
 private:
+  Ndb* mHopsConnection;
+  Ndb* mHopsworksConnection;
   ProjectsElasticSearch* mElasticSearch;
   std::string mSearchIndex;
   int mLRUCap;

@@ -106,7 +106,7 @@ private:
   void createListenerEvent();
   void subscribe();
   void unsubscribe();
-  void resubscribe(const std::string& why, bool newNdb);
+  void resubscribe(const std::string& why, bool clusterFailure);
   void poll();
   void endEpoch();
   bool admit(const std::vector<Event>& events);
@@ -131,6 +131,9 @@ private:
   std::vector<NdbRecAttr*> mRecAttr;
   std::vector<NdbRecAttr*> mRecAttrPre;
   bool mEventDefined;
+  // Set while subscribing again after a cluster failure, which keeps the event unless RonDB was
+  // initially restarted.
+  bool mAfterClusterFailure;
   ptime mSubscribedAt;
 
   // The epoch being received and its events; 0 between epochs.
@@ -159,7 +162,7 @@ TableTailer<TableRow>::TableTailer(Ndb* ndb, DBWatchTable<TableRow>* table,
     const int poll_maxTimeToWait, const Barrier barrier, CatchUpConf catchUp)
 : mNdbConnection(ndb), mStarted(false), mEventName(Utils::concat("tail-", table->getName())),
   mTable(table), mPollMaxTimeToWait(poll_maxTimeToWait), mBarrier(barrier), mCatchUp(catchUp),
-  mEventOp(nullptr), mEventDefined(false), mEpoch(0), mEpochLost(false), mLastGci(0),
+  mEventOp(nullptr), mEventDefined(false), mAfterClusterFailure(false), mEpoch(0), mEpochLost(false), mLastGci(0),
   mLastDeliveredGci(0), mMode(LIVE), mCutGci(0), mHeldEvents(0), mHeldAll(true),
   mCursor(std::numeric_limits<Int64>::min()), mCatchUpRows(0) {
 }
@@ -254,6 +257,12 @@ void TableTailer<TableRow>::subscribe() {
       if (mEventOp == nullptr) {
         NdbError error = mNdbConnection->getNdbError();
         // 4710, Event not found: dropped with the table or lost in an initial restart.
+        if (error.code == 4710 && mAfterClusterFailure) {
+          LOG_FATAL(mTable->getName() << ": the event ePipe defined on it is gone after a cluster failure: RonDB "
+                    "was initially restarted and lost its data. Either restore RonDB from a backup, after which "
+                    "ePipe carries on, or start ePipe with reindex = true (EPIPE_REINDEX=true) to rebuild the "
+                    "index from what RonDB holds.");
+        }
         mEventDefined = error.code != 4710;
         throw NdbRetryableError(mTable->getName(), error);
       }
@@ -291,7 +300,7 @@ void TableTailer<TableRow>::unsubscribe() {
 }
 
 template<typename TableRow>
-void TableTailer<TableRow>::resubscribe(const std::string& why, bool newNdb) {
+void TableTailer<TableRow>::resubscribe(const std::string& why, bool clusterFailure) {
   LOG_WARN(mTable->getName() << ": " << why << "; subscribing to its events again");
   barrierChanged();
   mEpochEvents.clear();
@@ -301,11 +310,13 @@ void TableTailer<TableRow>::resubscribe(const std::string& why, bool newNdb) {
   mLastDeliveredGci = 0;
   // RonDB lets ePipe reconnect after a cluster failure only once its event operations are dropped.
   unsubscribe();
-  if (newNdb && mCatchUp.mNewNdb) {
+  if (mCatchUp.mNewNdb) {
     delete mNdbConnection;
     mNdbConnection = mCatchUp.mNewNdb();
   }
+  mAfterClusterFailure = clusterFailure;
   subscribe();
+  mAfterClusterFailure = false;
   if (isLogTailer()) {
     startCatchUp(why);
   } else {
@@ -340,13 +351,14 @@ void TableTailer<TableRow>::poll() {
         mEpochLost = true;
         break;
       case NdbDictionary::Event::TE_OUT_OF_MEMORY:
-        resubscribe("events lost: the event buffer is full in epoch " + std::to_string(epoch), true);
+        resubscribe("events lost: the event buffer is full in epoch " + std::to_string(epoch), false);
         return;
       case NdbDictionary::Event::TE_CLUSTER_FAILURE:
       case NdbDictionary::Event::TE_DROP:
       case NdbDictionary::Event::TE_ALTER:
       case NdbDictionary::Event::TE_STOP:
-        resubscribe(std::string(getEventName(type)) + " in epoch " + std::to_string(epoch), true);
+        resubscribe(std::string(getEventName(type)) + " in epoch " + std::to_string(epoch),
+                    type == NdbDictionary::Event::TE_CLUSTER_FAILURE);
         return;
       default:
         break;

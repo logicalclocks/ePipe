@@ -54,11 +54,10 @@ typedef std::vector<DatasetInodes> DatasetInodesVec;
 
 typedef boost::unordered_map<Int64, DatasetInfo> DatasetInfoMap;
 
-Reindexer::Reindexer(const char* connection_string, const char* database_name,
-        const char* meta_database_name, const char* hive_meta_database_name,
+Reindexer::Reindexer(Ndb* hops_connection, Ndb* hopsworks_connection,
         const HttpClientConfig elastic_client_config, const std::string search_index, int
         elastic_batch_size, int elastic_issue_time, int lru_cap)
-: ClusterConnectionBase(connection_string, database_name, meta_database_name, hive_meta_database_name),
+: mHopsConnection(hops_connection), mHopsworksConnection(hopsworks_connection),
   mSearchIndex(search_index), mLRUCap(lru_cap) {
   mElasticSearch = new ProjectsElasticSearch(elastic_client_config, elastic_issue_time,
           elastic_batch_size, false, std::vector<MConn>{MConn()});
@@ -68,8 +67,8 @@ void Reindexer::run() {
   ptime start = Utils::getCurrentTime();
   mElasticSearch->start();
 
-  Ndb* metaConn = create_ndb_connection(mMetaDatabaseName);
-  Ndb* conn = create_ndb_connection(mDatabaseName);
+  Ndb* metaConn = mHopsworksConnection;
+  Ndb* conn = mHopsConnection;
 
   ProjectTable projectsTable(mLRUCap);
   INodeTable inodesTable(mLRUCap);
@@ -219,6 +218,6 @@ void Reindexer::run() {
 }
 
 Reindexer::~Reindexer() {
-
+  delete mElasticSearch;
 }
 

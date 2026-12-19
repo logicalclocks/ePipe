@@ -24,13 +24,12 @@
 class ClusterConnectionBase {
 public:
   ClusterConnectionBase(const char* connection_string, const char* database_name,
-          const char* meta_database_name, const char* hive_meta_database_name);
+          const char* meta_database_name);
   virtual ~ClusterConnectionBase();
 
 protected:
   const char* mDatabaseName;
   const char* mMetaDatabaseName;
-  const char* mHiveMetaDatabaseName;
   Ndb* create_ndb_connection(const char* database);
 
 private:

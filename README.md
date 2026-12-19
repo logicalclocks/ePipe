@@ -10,7 +10,6 @@ Compatibility
 | RonDB (NDB API, `libndbclient`) | 26.02 |
 | HopsFS schema (`hops` database) | 3.4.3.x, from `hops-metadata-dal-impl-ndb-enterprise` |
 | Hopsworks schema (`hopsworks` database) | `project`, `dataset` and `ops_log` as in Hopsworks 4 and 5 |
-| Hive metastore (`metastore` database), Hive cleaner only | Hopsworks Hive 3 schema, or Hive 4.1 |
 
 File and app provenance are not supported: HopsFS dropped their tables (`hdfs_file_provenance_log`, `hdfs_file_provenance_xattrs_buffer`, `yarn_app_provenance_log`) in schema 3.2.0.14.
 
@@ -35,7 +34,7 @@ Only a project's own datasets are indexed: a dataset directly under `/Projects/<
 
 For an event in a dataset that is not indexed, ePipe deletes the document with the event's inode id, which also removes a document an older ePipe wrote for it. A file moved into an indexed dataset is written in full.
 
-`reindex = true` rebuilds the same documents: every project, and each indexed dataset whose directory has metadata enabled, with its files.
+A rebuild of the index (see below) writes the same documents: every project, and each indexed dataset whose directory has metadata enabled, with its files.
 
 Delivery
 ========
@@ -47,7 +46,7 @@ Delivery
 | at start, with `recovery = true` | rows written while ePipe was down |
 | RonDB reports an epoch as inconsistent, or a data node failed | events may be lost |
 | ePipe's event buffer passes `eventbuffer_max_mb` | RonDB drops events; ePipe subscribes again on a new event buffer |
-| RonDB failed as a whole | ePipe waits, reconnects and subscribes again |
+| RonDB failed as a whole | ePipe waits, reconnects and subscribes again, unless RonDB was initially restarted (see below) |
 | `max_pending_events` rows are already in the pipeline | memory stays bounded; the rest wait in the table |
 
 The hand-over between the table and events is cut at a global checkpoint (GCI): rows of earlier GCIs come from the table, events of later ones are held and passed on after it, so a file's changes reach OpenSearch in the order HopsFS logged them. Delivery is at least once: a change whose document was sent but whose log row was not yet deleted when ePipe stopped is sent again.
@@ -63,6 +62,28 @@ While RonDB is unavailable, reads, log deletions and subscriptions wait and retr
 | `elastic_concurrency` | 4 | bulk requests in flight |
 | `max_pending_events` | 100000 | log rows held in memory |
 | `eventbuffer_max_mb` | 128 | MB of RonDB event buffer per tailed table |
+
+The index and the file system
+=============================
+
+The `_meta` of the `projects` index mapping records the HopsFS file system the index was built from: the block pool id HopsFS created when it was formatted, which it keeps in `hdfs_variables`. The id stays with HopsFS's metadata through upgrades, backups and restores; a new file system has a new one. At start, before it follows the logs, ePipe compares the two:
+
+| RonDB holds | The index was built from | ePipe |
+|-------------|--------------------------|-------|
+| a file system | the same one | carries on |
+| a file system | nothing recorded: a new index, or one an older ePipe built | records the file system and carries on; with `reindex = true`, rebuilds the index |
+| a file system | another one | exits; with `reindex = true`, rebuilds the index |
+| no file system yet | nothing recorded | waits for HopsFS to be formatted |
+| no file system | a file system | exits; with `reindex = true`, waits for HopsFS to be formatted and rebuilds the index |
+
+A rebuild deletes the index, creates it again from its template, writes its documents from RonDB, records the file system, and then follows the logs. `reindex = true` can stay set: an index built from the file system that RonDB holds is not rebuilt. To rebuild one anyway, delete the index and start ePipe with `reindex = true`.
+
+An initial restart of RonDB loses its data, and with it the events ePipe defined. A cluster failure otherwise keeps them, so when ePipe subscribes again after one and finds its event gone, it exits. Then either:
+
+* restore RonDB from a backup. The file system comes back with it, and ePipe carries on when it starts again, including with the log rows the backup held. Documents of changes made after the backup stay in the index until a rebuild.
+* or start ePipe with `reindex = true` (`EPIPE_REINDEX=true`; `epipe.config.reindex` in the Hopsworks Helm chart) to rebuild the index from what RonDB holds.
+
+On the index, ePipe's OpenSearch user needs `write` and `create_index` for documents and the `_meta`, `indices:admin/mappings/get` to read the `_meta`, and `indices:admin/delete` to rebuild it.
 
 How To build
 ============

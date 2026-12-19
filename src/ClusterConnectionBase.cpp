@@ -23,9 +23,8 @@
 extern int global_flag_skip_waiting_for_clean_cache;
 
 ClusterConnectionBase::ClusterConnectionBase(const char* connection_string,
-        const char* database_name, const char* meta_database_name, const char* hive_meta_database_name)
-: mDatabaseName(database_name), mMetaDatabaseName(meta_database_name),
-mHiveMetaDatabaseName(hive_meta_database_name) {
+        const char* database_name, const char* meta_database_name)
+: mDatabaseName(database_name), mMetaDatabaseName(meta_database_name) {
   mClusterConnection = connect_to_cluster(connection_string);
 }
 
@@ -47,8 +46,8 @@ Ndb_cluster_connection* ClusterConnectionBase::connect_to_cluster(const char *co
 
   // After every data node is lost, libndbclient reconnects only once no Ndb object holds a cached
   // table definition, and ePipe's idle readers and lanes hold theirs for good. Table definitions
-  // survive a system restart; if tables were created anew, the first operation on a stale one
-  // fails with a schema error and ePipe exits to start over.
+  // survive a system restart. An initial restart creates the tables anew: the tailers see their
+  // events gone and exit, and an operation on a stale definition fails with a schema error.
   global_flag_skip_waiting_for_clean_cache = 1;
   c = new Ndb_cluster_connection(connection_string);
 

@@ -24,15 +24,6 @@
 #include "ProjectsElasticSearch.h"
 #include "HopsworksOpsLogTailer.h"
 #include "ClusterConnectionBase.h"
-#include "hive/TBLSTailer.h"
-#include "hive/SDSTailer.h"
-#include "hive/ISCHEMATailer.h"
-#include "hive/SERDESTailer.h"
-#include "hive/CDSTailer.h"
-#include "hive/DBSTailer.h"
-#include "hive/PARTTailer.h"
-#include "hive/SkewedLocTailer.h"
-#include "hive/SkewedValuesTailer.h"
 #include "http/server/HttpServer.h"
 
 #include <boost/asio.hpp>
@@ -41,13 +32,13 @@
 class Notifier : public ClusterConnectionBase {
 public:
   Notifier(const char* connection_string, const char* database_name,
-          const char* meta_database_name, const char* hive_meta_database_name,
+          const char* meta_database_name,
           const TableUnitConf mutations_tu,
           const int poll_maxTimeToWait, const HttpClientConfig elastic_client_config, const bool hopsworks,
           const std::string elastic_search_index,
           const int elastic_batch_size, const int elastic_issue_time,
           const int lru_cap, const bool recovery, const bool stats,
-          Barrier barrier, const bool hiveCleaner, const std::string metricsServer,
+          Barrier barrier, const bool reindex, const std::string metricsServer,
           const int elastic_concurrency, const int max_pending_events, const int eventbuffer_max_mb);
   void start();
   virtual ~Notifier();
@@ -66,7 +57,7 @@ private:
   const bool mRecovery;
   const bool mStats;
   const Barrier mBarrier;
-  const bool mHiveCleaner;
+  const bool mReindex;
   const std::string mMetricsServer;
   const int mElasticConcurrency;
   const int mMaxPendingEvents;
@@ -80,19 +71,16 @@ private:
 
   HopsworksOpsLogTailer* mhopsworksOpsLogTailer;
 
-  TBLSTailer* mTblsTailer;
-  SDSTailer* mSDSTailer;
-  ISCHEMATailer* mISCHEMATailer;
-  SERDESTailer* mSERDESTailer;
-  CDSTailer* mCDSTailer;
-  DBSTailer* mDBSTailer;
-  PARTTailer* mPARTTailer;
-  SkewedLocTailer* mSkewedLocTailer;
-  SkewedValuesTailer* mSkewedValuesTailer;
-
   HttpServer* mHttpServer;
+  boost::thread mHttpServerThread;
   MetricsProviders* mMetricsProviders;
   void setup();
+  /*
+   * Waits until RonDB holds a formatted HopsFS, then checks that the index was built from that
+   * file system. An unmarked index is taken as built from it. With reindex, a missing or other
+   * mark rebuilds the index; without, a lost or other file system exits with what to do.
+   */
+  void matchIndexToDatabase();
   // An Ndb for a tailer, with its event buffer capped: past the cap RonDB reports lost events,
   // which a catch-up recovers, instead of growing the process without bound.
   Ndb* create_event_ndb_connection(const char* database);

@@ -7,8 +7,6 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 : "${RONDB_DIR:?set RONDB_DIR to an extracted RonDB release tarball}"
 : "${HOPS_SCHEMA_DIR:?set HOPS_SCHEMA_DIR to the schema/ directory of hops-metadata-dal-impl-ndb-enterprise}"
 : "${HOPSWORKS_DDL:?set HOPSWORKS_DDL to V4.0.0__initial_tables.sql from hopsworks-ee}"
-HIVE4_SCHEMA=${HIVE4_SCHEMA:-}
-HIVE3_SCHEMA=${HIVE3_SCHEMA:-}
 EPIPE=${EPIPE:-$HERE/../../build/ePipe}
 WORK=${WORK:-$HERE/work}
 PORT=${PORT:-41186}
@@ -17,6 +15,10 @@ NDBD_PORT=$((PORT + 1))
 MYSQL_PORT=$((PORT + 2))
 STUB_PORT=$((PORT + 3))
 CS=127.0.0.1:$MGM_PORT
+# The HopsFS file system seed.sql writes, and another one.
+BP1=BP-1-127.0.0.1-1700000000000
+BP2=BP-2-127.0.0.1-1700000000001
+BP2_STORAGE_INFO="X'14FFFFFFC9140000038F16094349442D6974657374150000018BCFE56800161C42502D322D3132372E302E302E312D3137303030303030303030303116094E414D455F4E4F4445'"
 
 rm -rf "$WORK"
 mkdir -p "$WORK"/{mgmd,ndbd,mysqld,logs}
@@ -46,7 +48,7 @@ wait_for() {
   FAILED=1
 }
 
-start_epipe() {
+write_ini() {
   local name=$1; shift
   {
     echo "connection = $CS"
@@ -62,6 +64,11 @@ start_epipe() {
     printf '%s\n' "$@"
   } > "$WORK/$name.ini"
   mkdir -p "$WORK/logs/$name"
+}
+
+start_epipe() {
+  local name=$1
+  write_ini "$@"
   : > "$WORK/bulk.jsonl"
   LD_LIBRARY_PATH="$RONDB_DIR/lib" "$EPIPE" -c "$WORK/$name.ini" > "$WORK/logs/$name.out" 2>&1 &
   EPIPE_PID=$!
@@ -77,6 +84,59 @@ expect_log() {
   else
     echo "FAIL $what: no '$line' in the log"; FAILED=1
   fi
+}
+
+# Passes when ePipe, run with the config lines given, exits non-zero with the line in its log.
+expect_exit() {
+  local name=$1 line=$2 what=$3; shift 3
+  write_ini "$name" "$@"
+  local rc=0
+  LD_LIBRARY_PATH="$RONDB_DIR/lib" timeout 120 "$EPIPE" -c "$WORK/$name.ini" > "$WORK/logs/$name.out" 2>&1 || rc=$?
+  if [ "$rc" = 0 ] || [ "$rc" = 124 ]; then
+    echo "FAIL $what: exit code $rc"; FAILED=1
+  else
+    expect_log "$name" "$line" "$what"
+  fi
+}
+
+# Passes when the running ePipe exits non-zero within 120 s with the line in its log.
+wait_exit() {
+  local name=$1 line=$2 what=$3 rc=0
+  for _ in $(seq 1 120); do kill -0 "$EPIPE_PID" 2>/dev/null || break; sleep 1; done
+  if kill -0 "$EPIPE_PID" 2>/dev/null; then
+    echo "FAIL $what: ePipe still runs"; FAILED=1
+    stop_epipe
+    return
+  fi
+  wait "$EPIPE_PID" || rc=$?
+  EPIPE_PID=""
+  if [ "$rc" = 0 ]; then
+    echo "FAIL $what: exit code 0"; FAILED=1
+  else
+    expect_log "$name" "$line" "$what"
+  fi
+}
+
+# The HopsFS block pool the stub's projects index is marked with.
+marker() {
+  python3 -I -c 'import json, sys, urllib.request
+try:
+    m = json.load(urllib.request.urlopen(sys.argv[1]))
+except Exception:
+    m = {}
+print(m.get("projects", {}).get("mappings", {}).get("_meta", {}).get("epipe", {}).get("hopsfs_block_pool", ""))' \
+    "http://127.0.0.1:$STUB_PORT/projects/_mapping"
+}
+
+# Polls until the index is marked with the block pool; fails after 60 s.
+wait_marker() {
+  local expected=$1 what=$2
+  for _ in $(seq 1 60); do
+    [ "$(marker)" = "$expected" ] && { echo "PASS $what"; return 0; }
+    sleep 1
+  done
+  echo "FAIL $what: '$(marker)' != '$expected'"
+  FAILED=1
 }
 
 # Retries a statement while RonDB comes back.
@@ -152,25 +212,22 @@ sleep 2
 for _ in $(seq 1 60); do sql -e "select 1" >/dev/null 2>&1 && break; sleep 2; done
 
 echo "== Loading schemas"
-sql -e "create database hops; create database hopsworks; create database metastore; create database metastore3"
+sql -e "create database hops; create database hopsworks"
 for f in $(grep -o '[a-z0-9_.-]*\.sql' "$HOPS_SCHEMA_DIR/create-tables.sh"); do
   sql hops < "$HOPS_SCHEMA_DIR/$f" > /dev/null
 done
 sql hopsworks < "$HOPSWORKS_DDL" > /dev/null
-# The RonDB mysqld that Hopsworks runs puts InnoDB tables on NDB.
-[ -n "$HIVE4_SCHEMA" ] && sed -E 's/ENGINE=(InnoDB|INNODB)/ENGINE=ndbcluster/' "$HIVE4_SCHEMA" | sql metastore
-[ -n "$HIVE3_SCHEMA" ] && sed -E 's/ENGINE=(InnoDB|INNODB)/ENGINE=ndbcluster/' "$HIVE3_SCHEMA" | sql metastore3
 sql < "$HERE/seed.sql"
 
-python3 -I "$HERE/bulk_stub.py" "$STUB_PORT" "$WORK/bulk.jsonl" &
+python3 -I "$HERE/bulk_stub.py" "$STUB_PORT" "$WORK/bulk.jsonl" "$WORK/index.jsonl" &
 STUB_PID=$!
 
 echo "== Scenario fs: hdfs_metadata_log and ops_log"
 # As in a pod: OpenSearch by host name, the password from the environment, the log on stdout,
 # and an EPIPE_ variable of the kind Kubernetes sets for a Service, which ePipe must ignore.
 export EPIPE_PASSWORD=s3cret EPIPE_METRICS_SERVICE_HOST=10.0.0.1
-start_epipe fs "hopsworks = true" "hivecleaner = false" "fs_mutations_tu = 500" "fs_mutations_tu = 5" "fs_mutations_tu = 2" \
-  "elastic_addr = localhost:$STUB_PORT" "username = epipe" "log_dir ="
+start_epipe fs "hopsworks = true" "fs_mutations_tu = 500" "fs_mutations_tu = 5" "fs_mutations_tu = 2" \
+  "elastic_addr = localhost:$STUB_PORT" "username = epipe" "log_dir =" "hivecleaner = false"
 unset EPIPE_PASSWORD EPIPE_METRICS_SERVICE_HOST
 sql hopsworks -e "
 INSERT INTO ops_log (op_id, op_on, op_type, project_id, dataset_id, inode_id) VALUES (119, 1, 0, 119, 3, 3), (1001, 0, 0, 119, 4, 4);"
@@ -218,25 +275,41 @@ if grep -q "ePipe started" "$WORK/logs/fs.out"; then
 else
   echo "FAIL empty log_dir did not log to stdout"; FAILED=1
 fi
+expect_log fs "Ignoring option hivecleaner" "an option of an earlier version only warned about"
+expect_log fs "Index projects records no file system: marked as built from HopsFS block pool $BP1" \
+  "an unmarked index marked with the file system RonDB holds"
+wait_marker "$BP1" "the index's _meta names the file system"
 
-echo "== Scenario reindex"
-: > "$WORK/bulk.jsonl"
-mkdir -p "$WORK/logs/reindex"
-cat > "$WORK/reindex.ini" <<EOF
-connection = $CS
-log_level = 1
-log_dir = $WORK/logs/reindex
-elastic_addr = 127.0.0.1:$STUB_PORT
-ewait_time = 500
-reindex = true
-reindex_of = all
-EOF
-LD_LIBRARY_PATH="$RONDB_DIR/lib" "$EPIPE" -c "$WORK/reindex.ini" > "$WORK/logs/reindex.out" 2>&1 || { echo "FAIL reindex exited non-zero"; FAILED=1; }
+echo "== Scenario reindex: RonDB holds another HopsFS than the index was built from"
+sql hops -e "UPDATE hdfs_variables SET value = $BP2_STORAGE_INFO WHERE id = 4"
+expect_exit other "RonDB holds HopsFS block pool $BP2, while index projects was built from block pool $BP1" \
+  "ePipe exits when RonDB holds another file system" "hopsworks = true"
+: > "$WORK/index.jsonl"
+start_epipe reindex "hopsworks = true" "reindex = true" "fs_mutations_tu = 500" "fs_mutations_tu = 5" "fs_mutations_tu = 2"
+wait_marker "$BP2" "the rebuilt index marked with the new file system"
+sleep 1
+stop_epipe
+expect_log reindex "Rebuilding index projects from HopsFS block pool $BP2 in place of block pool $BP1" "reindex = true rebuilds"
+if [ "$(python3 -I -c 'import json, sys; print(" ".join(json.loads(l)["method"] + " " + json.loads(l)["path"] for l in open(sys.argv[1])))' "$WORK/index.jsonl")" \
+    = "DELETE /projects PUT /projects PUT /projects/_mapping" ]; then
+  echo "PASS the index emptied, rebuilt and marked, in that order"
+else
+  echo "FAIL index operations: $(cat "$WORK/index.jsonl")"; FAILED=1
+fi
 python3 -I "$HERE/check.py" reindex "$WORK/bulk.jsonl" || FAILED=1
+: > "$WORK/index.jsonl"
+start_epipe reindex-again "hopsworks = true" "reindex = true" "fs_mutations_tu = 500" "fs_mutations_tu = 5" "fs_mutations_tu = 2"
+stop_epipe
+expect_log reindex-again "Index projects was built from HopsFS block pool $BP2, which RonDB holds" "reindex = true left on"
+if [ -s "$WORK/index.jsonl" ]; then
+  echo "FAIL the index rebuilt again: $(cat "$WORK/index.jsonl")"; FAILED=1
+else
+  echo "PASS an index built from the file system RonDB holds is not rebuilt"
+fi
 
 echo "== Scenario inode_idx fallback: a cluster where inode_id_unique could not be built"
 sql hops -e "ALTER TABLE hdfs_inodes DROP INDEX inode_id_unique"
-start_epipe fallback "hopsworks = true" "hivecleaner = false" "fs_mutations_tu = 500" "fs_mutations_tu = 5" "fs_mutations_tu = 2"
+start_epipe fallback "hopsworks = true" "fs_mutations_tu = 500" "fs_mutations_tu = 5" "fs_mutations_tu = 2"
 sql hops -e "
 INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name)
 VALUES (4, 6, 2, 4, 4, 'data.csv', 2, 4, 4, 'data.csv');"
@@ -251,7 +324,7 @@ python3 -I "$HERE/check.py" fallback "$WORK/bulk.jsonl" || FAILED=1
 
 echo "== Scenario backlog: a log bigger than the room ePipe has for it"
 sql < "$HERE/backlog.sql"
-start_epipe backlog "hopsworks = true" "hivecleaner = false" "fs_mutations_tu = 100" "fs_mutations_tu = 10" "fs_mutations_tu = 2" \
+start_epipe backlog "hopsworks = true" "fs_mutations_tu = 100" "fs_mutations_tu = 10" "fs_mutations_tu = 2" \
   "max_pending_events = 40" "elastic_concurrency = 4"
 wait_for "select count(*) from hops.hdfs_metadata_log" 0 "630 log rows written while ePipe was down consumed with room for 40"
 # One transaction, so one epoch, larger than the room: admitted whole or not at all.
@@ -267,7 +340,7 @@ expect_log backlog "hdfs_metadata_log caught up (start): 630 rows from the log" 
 expect_log backlog "hdfs_metadata_log catches up from the log: the pipeline is full" "events that found no room read from the log"
 
 echo "== Scenario lost: events RonDB drops when ePipe's event buffer is full"
-start_epipe lost "hopsworks = true" "hivecleaner = false" "fs_mutations_tu = 100" "fs_mutations_tu = 100" "fs_mutations_tu = 2" \
+start_epipe lost "hopsworks = true" "fs_mutations_tu = 100" "fs_mutations_tu = 100" "fs_mutations_tu = 2" \
   "eventbuffer_max_mb = 1"
 # The first transaction overfills the 1 MB event buffer. RonDB then drops the events of the
 # epoch after it, which the single-row changes written every 20 ms are certain to fall in.
@@ -338,7 +411,7 @@ else
 fi
 
 echo "== Scenario restart: RonDB fails and comes back while ePipe runs"
-start_epipe restart "hopsworks = true" "hivecleaner = false" "fs_mutations_tu = 100" "fs_mutations_tu = 10" "fs_mutations_tu = 2"
+start_epipe restart "hopsworks = true" "fs_mutations_tu = 100" "fs_mutations_tu = 10" "fs_mutations_tu = 2"
 sql hops -e "INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name) VALUES (4, 1001, 200, -1, -1, '-1', 2, 4, 4, 'f1001.csv');"
 wait_for "select count(*) from hops.hdfs_metadata_log" 0 "update before the failure consumed"
 pkill -9 -f "ndbmtd --ndb-connectstring=$CS" || true
@@ -353,26 +426,30 @@ python3 -I "$HERE/check.py" restart "$WORK/bulk.jsonl" || FAILED=1
 expect_log restart "hdfs_metadata_log: cluster failure; subscribing to its events again" "the tailer saw the cluster failure"
 expect_log restart "hdfs_metadata_log caught up (cluster failure)" "the tailer subscribed again and read what it missed"
 
-HIVE_COUNTS="select concat_ws(' ', (select count(*) from TBLS), (select count(*) from TABLE_PARAMS), (select count(*) from TAB_COL_STATS), (select count(*) from SDS), (select count(*) from SD_PARAMS), (select count(*) from CDS), (select count(*) from COLUMNS_V2), (select count(*) from SERDES), (select count(*) from SERDE_PARAMS))"
-
-if [ -n "$HIVE3_SCHEMA" ]; then
-  echo "== Scenario hive3: the cleaner deletes what dropping TBLS leaves behind"
-  sql metastore3 < "$HERE/hive3_table.sql"
-  start_epipe hive3 "hopsworks = false" "hivecleaner = true" "hive_meta_database = metastore3"
-  sql metastore3 -e "DELETE FROM TBLS WHERE TBL_ID = 1"
-  wait_for "use metastore3; $HIVE_COUNTS" "0 0 0 0 0 0 0 0 0" "every row of the dropped table removed"
-  stop_epipe
-fi
-
-if [ -n "$HIVE4_SCHEMA" ]; then
-  echo "== Scenario hive4: Hive drops its own rows and the cleaner finds nothing to do"
-  sql metastore < "$HERE/hive4_table.sql"
-  start_epipe hive4 "hopsworks = false" "hivecleaner = true" "hive_meta_database = metastore"
-  sql metastore < "$HERE/hive4_drop.sql"
-  wait_for "use metastore; $HIVE_COUNTS" "0 0 0 0 0 0 0 0 0" "table dropped"
-  sleep 5
-  stop_epipe
-fi
+echo "== Scenario initial: RonDB initially restarted while ePipe runs, then restored from a backup"
+"$RONDB_DIR/bin/ndb_mgm" -c "$CS" -e "START BACKUP 1 WAIT COMPLETED" > "$WORK/logs/backup.out" 2>&1
+cp -r "$WORK/ndbd/BACKUP/BACKUP-1" "$WORK/backup-1"
+start_epipe initial "hopsworks = true" "fs_mutations_tu = 100" "fs_mutations_tu = 10" "fs_mutations_tu = 2"
+pkill -9 -f "ndbmtd --ndb-connectstring=$CS" || true
+sleep 5
+"$RONDB_DIR/bin/ndbmtd" --ndb-connectstring="$CS" --ndb-nodeid=1 --initial
+"$RONDB_DIR/bin/ndb_waiter" -c "$CS" --timeout=300 >/dev/null
+wait_exit initial "the event ePipe defined on it is gone after a cluster failure: RonDB was initially restarted" \
+  "ePipe saw the initial restart and exited"
+expect_exit initial-empty "RonDB holds no HopsFS file system, while index projects was built from HopsFS block pool $BP2" \
+  "ePipe exits on a RonDB that lost its data" "hopsworks = true"
+# Unique indexes are rebuilt after the data, as ndb_restore requires.
+restore() { "$RONDB_DIR/bin/ndb_restore" -c "$CS" -n 1 -b 1 --backup-path="$WORK/backup-1" "$@" >> "$WORK/logs/restore.out" 2>&1; }
+{ restore -m -r --disable-indexes && restore --rebuild-indexes; } || { echo "FAIL ndb_restore, see $WORK/logs/restore.out"; FAILED=1; }
+start_epipe restored "hopsworks = true" "fs_mutations_tu = 100" "fs_mutations_tu = 10" "fs_mutations_tu = 2"
+sql_retry -e "SET GLOBAL ndb_metadata_sync = ON"
+sql_retry hops -e "INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name) VALUES (4, 1003, 300, -1, -1, '-1', 2, 4, 4, 'f1003.csv');"
+wait_for "select count(*) from hops.hdfs_metadata_log" 0 "update after the restore consumed"
+sleep 1
+stop_epipe
+expect_log restored "Index projects was built from HopsFS block pool $BP2, which RonDB holds" \
+  "ePipe carries on once RonDB is restored from a backup"
+python3 -I "$HERE/check.py" initial "$WORK/bulk.jsonl" || FAILED=1
 
 [ "$FAILED" = 0 ] && echo "== ALL PASSED" || echo "== FAILURES, logs in $WORK/logs"
 exit $FAILED

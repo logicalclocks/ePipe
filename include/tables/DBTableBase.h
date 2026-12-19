@@ -109,7 +109,6 @@ public:
 private:
   const std::string mTableName;
   StrVec mColumns;
-  boost::unordered_map<std::string, std::string> mOrderedIndexByColumn;
 
 protected:
 
@@ -117,6 +116,11 @@ protected:
   void ndbFail(const NdbError& error) const {
     if (isRetryable(error)) {
       throw NdbRetryableError(getName(), error);
+    }
+    if (error.classification == NdbError::SchemaError) {
+      LOG_FATAL(getName() << " - got error code: " << error.code << ", msg: " << error.message << ". The table "
+                "changed under ePipe, as in an initial restart of RonDB; ePipe exits, and checks its index "
+                "against RonDB when it starts again.");
     }
     LOG_NDB_API_FATAL(getName(), error);
   }
@@ -184,45 +188,6 @@ protected:
 
   bool hasIndex(Ndb* connection, const std::string& index_name) {
     return getDatabase(connection)->getIndex(index_name.c_str(), getName().c_str()) != nullptr;
-  }
-
-  /*
-   * The narrowest ordered index whose first column is the given column; exits
-   * when the table has none. Use it where index names differ between schema
-   * versions of the same table, as in the Hive metastore before and after the
-   * upgrade to Hive 4.
-   */
-  std::string getOrderedIndexOn(Ndb* connection, const std::string& column) {
-    auto cached = mOrderedIndexByColumn.find(column);
-    if (cached != mOrderedIndexByColumn.end()) {
-      return cached->second;
-    }
-    const NdbDictionary::Dictionary* database = getDatabase(connection);
-    NdbDictionary::Dictionary::List list;
-    if (database->listIndexes(list, getName().c_str()) != 0) {
-      ndbFail(database->getNdbError());
-    }
-    std::string best;
-    unsigned bestNoOfColumns = 0;
-    for (unsigned i = 0; i < list.count; i++) {
-      if (list.elements[i].type != NdbDictionary::Object::OrderedIndex) {
-        continue;
-      }
-      const NdbDictionary::Index* index = database->getIndex(list.elements[i].name, getName().c_str());
-      if (index == nullptr || column != index->getColumn(0)->getName()) {
-        continue;
-      }
-      if (best.empty() || index->getNoOfColumns() < bestNoOfColumns) {
-        best = list.elements[i].name;
-        bestNoOfColumns = index->getNoOfColumns();
-      }
-    }
-    if (best.empty()) {
-      LOG_FATAL(getName() << " has no ordered index that starts with column " << column);
-    }
-    LOG_INFO(getName() << " uses index " << best << " for lookups on " << column);
-    mOrderedIndexByColumn[column] = best;
-    return best;
   }
 
   NdbIndexOperation* getNdbIndexOperation(NdbTransaction* transaction, const NdbDictionary::Index* index) {

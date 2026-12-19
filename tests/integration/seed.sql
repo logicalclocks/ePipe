@@ -3,6 +3,8 @@
 -- Around it, datasets ePipe must not index: the training datasets of demo, its
 -- feature store database in the Hive warehouse, and Logs, which has metadata off.
 USE hops;
+-- HopsFS's storage info after a format: its block pool is BP-1-127.0.0.1-1700000000000.
+INSERT INTO hdfs_variables (id, value) VALUES (4, X'14FFFFFFC9140000038F16094349442D6974657374150000018BCFE56800161C42502D312D3132372E302E302E312D3137303030303030303030303016094E414D455F4E4F4445');
 INSERT INTO hdfs_users (id, name) VALUES (1, 'hdfs'), (2, 'demo__meb10000');
 INSERT INTO hdfs_groups (id, name) VALUES (1, 'hdfs'), (2, 'demo__ds');
 INSERT INTO hdfs_inodes (partition_id, parent_id, name, id, user_id, group_id, size, quota_enabled, is_dir, under_construction, logical_time, meta_enabled)

@@ -135,6 +135,10 @@ public:
   HttpResponse delete_(std::string target){
     return request(http::verb::delete_, target);
   }
+
+  HttpResponse send(http::verb verb, std::string target, std::string data){
+    return request(verb, target, data);
+  }
 private:
   std::vector<HttpAddress> mEndpoints;
   HttpClientConfig mConfig;

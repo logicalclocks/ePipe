@@ -18,23 +18,26 @@
  */
 
 #include "Notifier.h"
+#include "Reindexer.h"
+#include "SearchIndex.h"
+#include "tables/HdfsVariablesTable.h"
 
 Notifier::Notifier(const char* connection_string, const char* database_name,
-    const char* meta_database_name, const char* hive_meta_database_name,
+    const char* meta_database_name,
         const TableUnitConf mutations_tu, const int poll_maxTimeToWait,
         const HttpClientConfig elastic_client_config, const bool hopsworks,
         const std::string elastic_search_index,
         const int elastic_batch_size, const int elastic_issue_time,
         const int lru_cap, const bool recovery,
-        const bool stats, Barrier barrier, const bool hiveCleaner, const std::string metricsServer,
+        const bool stats, Barrier barrier, const bool reindex, const std::string metricsServer,
         const int elastic_concurrency, const int max_pending_events, const int eventbuffer_max_mb)
-: ClusterConnectionBase(connection_string, database_name, meta_database_name, hive_meta_database_name), 
+: ClusterConnectionBase(connection_string, database_name, meta_database_name), 
     mMutationsTU(mutations_tu),
     mPollMaxTimeToWait(poll_maxTimeToWait),  mElasticClientConfig(elastic_client_config), mHopsworksEnabled(hopsworks),
     mElasticSearchIndex(elastic_search_index),
     mElasticBatchsize(elastic_batch_size), mElasticIssueTime(elastic_issue_time),
     mLRUCap(lru_cap),
-    mRecovery(recovery), mStats(stats), mBarrier(barrier), mHiveCleaner(hiveCleaner), mMetricsServer(metricsServer),
+    mRecovery(recovery), mStats(stats), mBarrier(barrier), mReindex(reindex), mMetricsServer(metricsServer),
     mElasticConcurrency(std::max(1, elastic_concurrency)), mMaxPendingEvents(std::max(1, max_pending_events)),
     mEventBufferMaxMB(eventbuffer_max_mb) {
   setup();
@@ -42,6 +45,15 @@ Notifier::Notifier(const char* connection_string, const char* database_name,
 
 void Notifier::start() {
   LOG_INFO("ePipe starting...");
+  // Up first: Kubernetes probes it while ePipe waits for HopsFS or rebuilds the index.
+  if (mStats) {
+    mHttpServerThread = boost::thread(&HttpServer::run, mHttpServer);
+  }
+
+  if (mMutationsTU.isEnabled() || mHopsworksEnabled) {
+    matchIndexToDatabase();
+  }
+
   ptime t1 = getCurrentTime();
 
   if (mMutationsTU.isEnabled()) {
@@ -58,24 +70,8 @@ void Notifier::start() {
     mhopsworksOpsLogTailer->start();
   }
 
-  if(mHiveCleaner) {
-    mTblsTailer->start();
-    mSDSTailer->start();
-    mISCHEMATailer->start();
-    mDBSTailer->start();
-    mSERDESTailer->start();
-    mCDSTailer->start();
-    mPARTTailer->start();
-    mSkewedLocTailer->start();
-    mSkewedValuesTailer->start();
-  }
-
   ptime t2 = getCurrentTime();
   LOG_INFO("ePipe started in " << getTimeDiffInMilliseconds(t1, t2) << " msec");
-
-  if(mStats) {
-    mHttpServer->run();
-  }
 
   if (mMutationsTU.isEnabled()) {
     mFsMutationsBatcher->waitToFinish();
@@ -90,19 +86,56 @@ void Notifier::start() {
     mhopsworksOpsLogTailer->waitToFinish();
   }
 
-  if(mHiveCleaner) {
-    mTblsTailer->waitToFinish();
-    mSDSTailer->waitToFinish();
-    mISCHEMATailer->waitToFinish();
-    mDBSTailer->waitToFinish();
-    mSERDESTailer->waitToFinish();
-    mCDSTailer->waitToFinish();
-    mPARTTailer->waitToFinish();
-    mSkewedLocTailer->waitToFinish();
-    mSkewedValuesTailer->waitToFinish();
+  mConnectionChecker.join();
+}
+
+void Notifier::matchIndexToDatabase() {
+  SearchIndex index(mElasticClientConfig, mElasticSearchIndex);
+  boost::optional<std::string> builtFrom = index.getBuiltFrom();
+  const std::string restart = "Either restore RonDB from a backup, after which ePipe carries on, or start ePipe "
+      "with reindex = true (EPIPE_REINDEX=true) to rebuild the index from what RonDB holds.";
+
+  Ndb* hops = create_ndb_connection(mDatabaseName);
+  HdfsVariablesTable variables;
+  boost::optional<std::string> fileSystem;
+  for (int attempt = 1;; attempt++) {
+    withNdbRetry("Reading which HopsFS RonDB holds", [&]() { fileSystem = variables.getBlockPoolId(hops); });
+    if (fileSystem) {
+      break;
+    }
+    if (builtFrom && !mReindex) {
+      LOG_FATAL("RonDB holds no HopsFS file system, while index " << index.getName() << " was built from HopsFS "
+                "block pool " << *builtFrom << ": RonDB was initially restarted and lost its data. " << restart);
+    }
+    if (attempt == 1 || attempt % 12 == 0) {
+      LOG_INFO("Waiting for RonDB to hold a formatted HopsFS");
+    }
+    boost::this_thread::sleep(boost::posix_time::seconds(5));
   }
 
-  mConnectionChecker.join();
+  if (builtFrom == fileSystem) {
+    LOG_INFO("Index " << index.getName() << " was built from HopsFS block pool " << *fileSystem
+             << ", which RonDB holds");
+  } else if (!builtFrom && !mReindex) {
+    LOG_INFO("Index " << index.getName() << " records no file system: marked as built from HopsFS block pool "
+             << *fileSystem);
+    index.setBuiltFrom(*fileSystem);
+  } else if (!mReindex) {
+    LOG_FATAL("RonDB holds HopsFS block pool " << *fileSystem << ", while index " << index.getName()
+              << " was built from block pool " << *builtFrom << ": RonDB was initially restarted or "
+              "installed anew, and holds another file system. " << restart);
+  } else {
+    LOG_INFO("Rebuilding index " << index.getName() << " from HopsFS block pool " << *fileSystem
+             << (builtFrom ? " in place of block pool " + *builtFrom : std::string()));
+    Ndb* hopsworks = create_ndb_connection(mMetaDatabaseName);
+    index.recreate();
+    Reindexer reindexer(hops, hopsworks, mElasticClientConfig, mElasticSearchIndex, mElasticBatchsize,
+                        mElasticIssueTime, mLRUCap);
+    reindexer.run();
+    index.setBuiltFrom(*fileSystem);
+    delete hopsworks;
+  }
+  delete hops;
 }
 
 void Notifier::setup() {
@@ -147,44 +180,6 @@ void Notifier::setup() {
         mPollMaxTimeToWait, mBarrier, CatchUpConf{create_ndb_connection(mMetaDatabaseName), admission, mRecovery,
         static_cast<size_t>(capacity / 2), [this]() { return create_event_ndb_connection(mMetaDatabaseName); }},
         mProjectsElasticSearch, mLRUCap, mElasticSearchIndex);
-  }
-
-  if(mHiveCleaner) {
-    Ndb *tbls_tailer_connection = create_event_ndb_connection(mHiveMetaDatabaseName);
-    mTblsTailer = new TBLSTailer(tbls_tailer_connection, mPollMaxTimeToWait,
-        mBarrier);
-
-    Ndb *sds_tailer_connection = create_event_ndb_connection(mHiveMetaDatabaseName);
-    mSDSTailer = new SDSTailer(sds_tailer_connection, mPollMaxTimeToWait,
-        mBarrier);
-
-    Ndb *ischema_tailer_connection = create_event_ndb_connection(mHiveMetaDatabaseName);
-    mISCHEMATailer = new ISCHEMATailer(ischema_tailer_connection, mPollMaxTimeToWait,
-        mBarrier);
-
-    Ndb *dbs_tailer_connection = create_event_ndb_connection(mHiveMetaDatabaseName);
-    mDBSTailer = new DBSTailer(dbs_tailer_connection, mPollMaxTimeToWait,
-        mBarrier);
-
-    Ndb *serdes_tailer_connection = create_event_ndb_connection(mHiveMetaDatabaseName);
-    mSERDESTailer = new SERDESTailer(serdes_tailer_connection, mPollMaxTimeToWait,
-        mBarrier);
-
-    Ndb *cds_tailer_connection = create_event_ndb_connection(mHiveMetaDatabaseName);
-    mCDSTailer = new CDSTailer(cds_tailer_connection, mPollMaxTimeToWait,
-        mBarrier);
-
-    Ndb *part_tailer_connection = create_event_ndb_connection(mHiveMetaDatabaseName);
-    mPARTTailer = new PARTTailer(part_tailer_connection, mPollMaxTimeToWait,
-                               mBarrier);
-
-    Ndb *skl_tailer_connection = create_event_ndb_connection(mHiveMetaDatabaseName);
-    mSkewedLocTailer = new SkewedLocTailer(skl_tailer_connection,
-        mPollMaxTimeToWait, mBarrier);
-
-    Ndb *skv_tailer_connection = create_event_ndb_connection(mHiveMetaDatabaseName);
-    mSkewedValuesTailer = new SkewedValuesTailer(skv_tailer_connection,
-        mPollMaxTimeToWait, mBarrier);
   }
 
   if(mStats) {

@@ -21,7 +21,6 @@
 #include <boost/algorithm/string/case_conv.hpp>
 #include <boost/program_options.hpp>
 #include "Version.h"
-#include "Reindexer.h"
 
 namespace po = boost::program_options;
 
@@ -31,7 +30,6 @@ int main(int argc, char** argv) {
     std::string connection_string;
     std::string database_name = "hops";
     std::string meta_database_name = "hopsworks";
-    std::string hive_meta_database_name = "metastore";
 
     int poll_maxTimeToWait = 2000;
     std::string elastic_addr = "localhost:9200";
@@ -54,9 +52,6 @@ int main(int argc, char** argv) {
     Barrier barrier = EPOCH;
 
     bool reindex = false;
-    std::string reindex_of = "all";
-
-    bool hiveCleaner = false;
 
     std::string metricsServer = "0.0.0.0:9191";
 
@@ -86,9 +81,6 @@ int main(int argc, char** argv) {
          "database name.")
         ("meta_database", po::value<std::string>(&meta_database_name)->default_value(
             meta_database_name), "database name for metadata")
-        ("hive_meta_database",
-         po::value<std::string>(&hive_meta_database_name)->default_value(
-             hive_meta_database_name), "database name for hive metadata")
         ("poll_maxTimeToWait",
          po::value<int>(&poll_maxTimeToWait)->default_value(poll_maxTimeToWait),
          "max time to wait in miliseconds while waiting for events in pollEvents")
@@ -101,10 +93,6 @@ int main(int argc, char** argv) {
          "host:port of the OpenSearch servers, comma separated")
         ("hopsworks", po::value<bool>(&hopsworks)->default_value(hopsworks),
          "enable or disable hopsworks")
-        ("hivecleaner",
-         po::value<bool>(&hiveCleaner)->default_value(hiveCleaner),
-         "delete the metastore rows that the Hopsworks Hive 3 schema leaves orphaned; "
-         "a metastore created by Hive 4 enforces its foreign keys and needs no cleaner")
         ("index", po::value<std::string>(&elastic_index)->default_value(elastic_index), "Elastic index to add the data to.")
         ("elastic_batch",
          po::value<int>(&elastic_batch_size)->default_value(elastic_batch_size),
@@ -131,9 +119,7 @@ int main(int argc, char** argv) {
         ("barrier", po::value<int>()->default_value(barrier),
          "Table tailer barrier type. EPOCH=0, GCI=1")
         ("reindex", po::value<bool>(&reindex)->default_value(reindex),
-         "initialize an empty index with all metadata")
-        ("reindex_of", po::value<std::string>(&reindex_of)->default_value(reindex_of),
-         "define index to initialize [project]")
+         "rebuild the index from RonDB at start, unless it was built from the HopsFS that RonDB holds")
         ("ssl_enabled", po::value<bool>(&sslEnabled)->default_value(sslEnabled),
          "ssl enabled or disabled for elastic communication")
         ("ca_path", po::value<std::string>(&caPath)->default_value(caPath),
@@ -184,10 +170,19 @@ int main(int argc, char** argv) {
       return fileOptions.find_nothrow(option, false) != nullptr ? option : "";
     }), vm);
 
+    std::vector<std::string> unknownOptions;
     if (vm.count("config")) {
       std::ifstream ifs(vm["config"].as<std::string>().c_str());
-      if (ifs)
-        po::store(po::parse_config_file(ifs, fileOptions), vm);
+      if (ifs) {
+        // Options of earlier versions, such as hivecleaner, are left in config files on upgrade.
+        po::parsed_options parsed = po::parse_config_file(ifs, fileOptions, true);
+        po::store(parsed, vm);
+        for (const po::option& option : parsed.options) {
+          if (option.unregistered) {
+            unknownOptions.push_back(option.string_key);
+          }
+        }
+      }
     }
     po::notify(vm);
 
@@ -204,8 +199,10 @@ int main(int argc, char** argv) {
       log_level = static_cast<LogSeverityLevel> (vm["log_level"].as<int>());
     }
 
-    std::string log_prefix = reindex ? "epipe_reindex" : "epipe"; 
-    Logger::initLogging(log_prefix,log_dir, log_rotation_size, log_max_files, log_level);
+    Logger::initLogging("epipe", log_dir, log_rotation_size, log_max_files, log_level);
+    for (const std::string& option : unknownOptions) {
+      LOG_WARN("Ignoring option " << option << ", which this version of ePipe does not have");
+    }
 
     if (connection_string.empty() || database_name.empty() ||
         meta_database_name.empty()) {
@@ -216,38 +213,18 @@ int main(int argc, char** argv) {
 
     HttpClientConfig config = {elastic_addr, sslEnabled, caPath, username,
                                password};
-    if (reindex) {
-      if(reindex_of == "project") {
-        LOG_INFO("Create Elasticsearch index at " << elastic_index);
-        Reindexer *reindexer = new Reindexer(connection_string.c_str(),
-                                             database_name.c_str(),
-                                             meta_database_name.c_str(),
-                                             hive_meta_database_name.c_str(),
-                                             config, elastic_index, elastic_batch_size,
-                                             elastic_issue_time, lru_cap);
-        reindexer->run();
-      } else if(reindex_of == "all") {
-        LOG_INFO("Create Elasticsearch index at " << elastic_index);
-        Reindexer *projectReindexer = new Reindexer(connection_string.c_str(),
-                database_name.c_str(), meta_database_name.c_str(), hive_meta_database_name.c_str(),
-                config, elastic_index, elastic_batch_size, elastic_issue_time, lru_cap);
-        projectReindexer->run();
-      }
-    } else {
-      Notifier *notifer = new Notifier(connection_string.c_str(),
-                                       database_name.c_str(),
-                                       meta_database_name.c_str(),
-                                       hive_meta_database_name.c_str(),
-                                       mutations_tu,
-                                       poll_maxTimeToWait, config,
-                                       hopsworks, elastic_index,
-                                       elastic_batch_size, elastic_issue_time,
-                                       lru_cap,
-                                       recovery, stats, barrier,
-                                       hiveCleaner, metricsServer, elastic_concurrency,
-                                       max_pending_events, eventbuffer_max_mb);
-      notifer->start();
-    }
+    Notifier *notifer = new Notifier(connection_string.c_str(),
+                                     database_name.c_str(),
+                                     meta_database_name.c_str(),
+                                     mutations_tu,
+                                     poll_maxTimeToWait, config,
+                                     hopsworks, elastic_index,
+                                     elastic_batch_size, elastic_issue_time,
+                                     lru_cap,
+                                     recovery, stats, barrier,
+                                     reindex, metricsServer, elastic_concurrency,
+                                     max_pending_events, eventbuffer_max_mb);
+    notifer->start();
     return EXIT_SUCCESS;
   }catch(const po::error &ex){
     LOG_ERROR(ex.what());
