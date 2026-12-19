@@ -30,27 +30,37 @@ bulk) {
   INodeMap inodes = mInodesTable.get(mNdbConnection.hopsConnection, data_batch);
   XAttrMap xattrs = mXAttrTable.get(mNdbConnection.hopsConnection, data_batch);
   INodeRow projectsInode = mInodesTable.getProjectsInode(mNdbConnection.hopsConnection);
+  DatasetsIndexed indexed;
   if (mHopsworksEnabled) {
     for (Fmq::iterator it = data_batch->begin(); it != data_batch->end(); ++it) {
       FsMutationRow row = *it;
-      DatasetProjectSCache::getInstance().loadDatasetFromInode(row.mDatasetINodeId,
+      if (indexed.find(row.mDatasetINodeId) == indexed.end()) {
+        indexed[row.mDatasetINodeId] = DatasetProjectSCache::getInstance().loadDatasetFromInode(row.mDatasetINodeId,
                                                                mNdbConnection.hopsConnection, mInodesTable,
                                                                mNdbConnection.hopsworksConnection, mProjectTable, mDatasetTable,
                                                                projectsInode);
+      }
     }
   }
-  createJSON(data_batch, inodes, xattrs, bulk);
+  createJSON(data_batch, inodes, xattrs, indexed, bulk);
 }
 
 void FsMutationsDataReader::createJSON(Fmq* pending, INodeMap& inodes,
-    XAttrMap& xattrs, eBulk& bulk) {
+    XAttrMap& xattrs, DatasetsIndexed& indexed, eBulk& bulk) {
   for (Fmq::iterator it = pending->begin(); it != pending->end(); ++it) {
     FsMutationRow row = *it;
+    if (mHopsworksEnabled && !indexed[row.mDatasetINodeId]) {
+      // Outside a project's own datasets (DatasetRow::isIndexed). Deleting rather than dropping
+      // the event also removes a document an older ePipe indexed for the file.
+      LOG_DEBUG("Dataset " << row.mDatasetINodeId << " is not indexed, deleting " << row.mInodeId);
+      bulk.push(mFSLogTable.getLogRemovalHandler(row), row.mEventCreationTime,
+                INodeRow::to_delete_json(mSearchIndex, row.mInodeId));
+      continue;
+    }
     if (row.isINodeOperation()) {
       if (!row.requiresReadingINode()) {
-        //Handle the delete and change dataset
         bulk.push(mFSLogTable.getLogRemovalHandler(row), row.mEventCreationTime,
-                INodeRow::to_delete_change_dataset_json(mSearchIndex, row));
+                INodeRow::to_delete_json(mSearchIndex, row.mInodeId));
         continue;
       }
 

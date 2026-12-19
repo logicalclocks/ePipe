@@ -122,8 +122,10 @@ struct FsMutationRow {
     FsUpdate || mOperation == FsRename || mOperation == FsChangeDataset;
   }
 
+  // A move between two datasets is written as a full document: the file may come from a
+  // dataset that is not indexed, so there may be no document to update.
   bool requiresReadingINode(){
-    return mOperation == FsAdd || mOperation == FsUpdate || mOperation == FsRename;
+    return mOperation == FsAdd || mOperation == FsUpdate || mOperation == FsRename || mOperation == FsChangeDataset;
   }
 
   Int64 getPartitionId(){

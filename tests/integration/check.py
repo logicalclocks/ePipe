@@ -32,6 +32,10 @@ def inode_doc(ops, inode_id, **fields):
     return any(all(d.get(k) == v for k, v in fields.items()) for d in docs)
 
 
+def actions(ops, inode_id):
+    return [a for a, i, d in ops if i == inode_id]
+
+
 def fs(ops):
     xattrs = [d for a, i, d in ops if a == "update" and i == 5 and "xattr" in d]
     auth = {json.loads(l).get("authorization") for l in open(sys.argv[2])}
@@ -48,14 +52,21 @@ def fs(ops):
                "Latin-1 file name read back and used as a key"),
         expect(xattrs == [{"xattr": {"owner_note": {"note": "résumé ✓"}}}], "binary xattr value kept as UTF-8"),
         expect(inode_doc(ops, 5, operation=2, size=4321, timestamp=3), "update carries the new size"),
-        expect(ops[-1] == ("delete", 5, None), "delete is the last action for the file"),
+        expect(actions(ops, 5)[-1] == "delete", "delete is the last action for the file"),
+        expect(all(actions(ops, i) == ["delete"] for i in (7, 12, 13)),
+               "training datasets, feature store and feature group file only deleted, never indexed"),
+        expect(all(actions(ops, i) == ["delete"] for i in (20, 21)),
+               "dataset and project deleted before ePipe read the log are deleted"),
+        expect(actions(ops, 8) == ["delete", "update"]
+               and inode_doc(ops, 8, name="td.csv", dataset_id=4, project_id=119, operation=4, size=10),
+               "file moved out of the training datasets indexed in full"),
     ])
 
 
 def reindex(ops):
     ids = sorted(i for a, i, d in ops if a == "update" and d.get("doc_type"))
     return all([
-        expect(ids == [3, 4, 5, 6], "project, dataset and both files reindexed"),
+        expect(ids == [3, 4, 5, 6, 8], "only the project, ds and its files reindexed"),
         expect(any(i == 5 and "xattr" in d for a, i, d in ops if d), "xattr reindexed"),
     ])
 

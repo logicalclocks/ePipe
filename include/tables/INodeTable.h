@@ -28,21 +28,23 @@
 #include "Cache.h"
 
 struct INodeRow {
-  Int64 mParentId;
+  Int64 mParentId = DONT_EXIST_INT64();
   std::string mName;
-  Int64 mPartitionId;
-  Int64 mId;
+  Int64 mPartitionId = DONT_EXIST_INT64();
+  Int64 mId = DONT_EXIST_INT64();
   Int64 mSize;
   int mUserId;
   int mGroupId;
   std::string mUserName;
   std::string mGroupName;
-  
+
   int mLogicalTime;
   FsOpType mOperation;
   bool mIsDir;
   Int8 mNumUserXAttrs;
   Int8 mNumSysXAttrs;
+  // HopsFS logs mutations under a dataset directory only while this is set.
+  bool mMetaEnabled = false;
 
   bool has_xattrs(){
     return mNumUserXAttrs > 0 ||  mNumSysXAttrs > 0;
@@ -147,88 +149,10 @@ struct INodeRow {
     out << sbDoc.GetString() << std::endl;
     return out.str();
   }
-
-  static std::string to_change_dataset_json(std::string index, FsMutationRow row){
-    std::stringstream out;
-    rapidjson::StringBuffer sbOp;
-    rapidjson::Writer<rapidjson::StringBuffer> opWriter(sbOp);
-
-    opWriter.StartObject();
-
-    opWriter.String("update");
-    opWriter.StartObject();
-
-    opWriter.String("_id");
-    opWriter.Int64(row.mInodeId);
-    opWriter.String("_index");
-    opWriter.String(index.c_str());
-
-    opWriter.EndObject();
-
-    opWriter.EndObject();
-
-    out << sbOp.GetString() << std::endl;
-
-    rapidjson::StringBuffer sbDoc;
-    rapidjson::Writer<rapidjson::StringBuffer> docWriter(sbDoc);
-
-    docWriter.StartObject();
-    docWriter.String("doc");
-    docWriter.StartObject();
-
-    docWriter.String("dataset_id");
-    docWriter.Int64(row.mDatasetINodeId);
-
-    docWriter.String("timestamp");
-    docWriter.Int(row.mLogicalTime);
-
-    docWriter.EndObject();
-
-    docWriter.String("doc_as_upsert");
-    docWriter.Bool(true);
-
-    docWriter.EndObject();
-
-    out << sbDoc.GetString() << std::endl;
-    return out.str();
-  }
-  
-  static std::string to_delete_change_dataset_json(std::string index, FsMutationRow row){
-    if(row.mOperation == FsDelete){
-      return to_delete_json(index, row.mInodeId);
-    }else if(row.mOperation == FsChangeDataset){
-      return to_change_dataset_json(index, row);
-    }
-    return "";
-  }
 };
 
 typedef boost::unordered_map<Int64, INodeRow> INodeMap;
 typedef std::vector<INodeRow> INodeVec;
-
-class FVInodeCache {
-public:
-  FVInodeCache(int lru_cap, const char* prefix) : mFeatureViewInodes(lru_cap, prefix) {}
-
-  bool contains(Int64 parentIId) {
-    return mFeatureViewInodes.contains(parentIId);
-  }
-
-  Int64 get(Int64 parentIId) {
-    return mFeatureViewInodes.get(parentIId).get();
-  }
-
-  void add(Int64 parentIId, Int64 featureViewIId) {
-    mFeatureViewInodes.put(parentIId, featureViewIId);
-  }
-
-  void remove(Int64 parentIId) {
-    mFeatureViewInodes.remove(parentIId);
-  }
-private:
-  Cache<Int64, Int64> mFeatureViewInodes;
-};
-typedef CacheSingleton<FVInodeCache> FeatureViewInodeCache;
 
 // The hash part of the UNIQUE KEY inode_id_unique (id) that HopsFS 3.4.3.3 adds.
 // HopsFS keeps the older non-unique inode_idx only until every NameNode uses it.
@@ -251,7 +175,7 @@ public:
     addColumn("is_dir");
     addColumn("num_user_xattrs");
     addColumn("num_sys_xattrs");
-    FeatureViewInodeCache::getInstance(lru_cap, "FeatureViewInodeCache");
+    addColumn("meta_enabled");
   }
 
   INodeRow getRow(NdbRecAttr* values[]) {
@@ -267,6 +191,7 @@ public:
     row.mIsDir = values[8]->int8_value() == 1;
     row.mNumUserXAttrs = values[9]->int8_value();
     row.mNumSysXAttrs = values[10]->int8_value();
+    row.mMetaEnabled = values[11]->isNULL() == 0 && values[11]->int8_value() == 1;
     return row;
   }
 

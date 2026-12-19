@@ -54,11 +54,11 @@ struct XAttrPartKey {
 typedef std::vector<XAttrPartKey> XAttrPartKeyVec;
 
 struct XAttrRowPart{
-  Int64 mInodeId;
-  Int8 mNamespace;
+  Int64 mInodeId = DONT_EXIST_INT64();
+  Int8 mNamespace = 0;
   std::string mName;
-  Int16 mIndex;
-  Int16 mNumParts;
+  Int16 mIndex = 0;
+  Int16 mNumParts = 0;
   std::string mValue;
 
   std::string to_string(){

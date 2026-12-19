@@ -14,6 +14,29 @@ Compatibility
 
 File and app provenance are not supported: HopsFS dropped their tables (`hdfs_file_provenance_log`, `hdfs_file_provenance_xattrs_buffer`, `yarn_app_provenance_log`) in schema 3.2.0.14.
 
+What is indexed
+===============
+
+ePipe writes to the `projects` index:
+
+| Document | Source |
+|----------|--------|
+| a project | `ops_log` |
+| a dataset | `ops_log`, which Hopsworks writes only for searchable datasets |
+| a file or directory, with its extended attributes | `hdfs_metadata_log`, which HopsFS writes only under a dataset directory with metadata enabled |
+
+Only a project's own datasets are indexed: a dataset directly under `/Projects/<project>`, of type `DATASET` in the `dataset` table. Not indexed, even with metadata enabled:
+
+| Dataset | Holds |
+|---------|-------|
+| `<project>_featurestore.db` in the Hive warehouse (`dstype` FEATURESTORE) | feature group files |
+| `<project>_Training_Datasets` | training dataset files |
+| a project's Hive database (`dstype` HIVEDB) | Hive table files |
+
+For an event in a dataset that is not indexed, ePipe deletes the document with the event's inode id, which also removes a document an older ePipe wrote for it. A file moved into an indexed dataset is written in full.
+
+`reindex = true` rebuilds the same documents: every project, and each indexed dataset whose directory has metadata enabled, with its files.
+
 How To build
 ============
 

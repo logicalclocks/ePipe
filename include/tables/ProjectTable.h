@@ -25,7 +25,7 @@
 #include "INodeTable.h"
 
 struct ProjectRow {
-  int mId;
+  int mId = DONT_EXIST_INT();
   std::string mProjectName;
   std::string mUserName;
   std::string mDescription;

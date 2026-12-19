@@ -23,12 +23,24 @@
 #include "DBTable.h"
 #include "DocType.h"
 
+// dstype holds the ordinal of Hopsworks' DatasetType: DATASET, HIVEDB, FEATURESTORE, MODELREGISTRY.
+#define DATASET_TYPE_DATASET 0
+#define TRAINING_DATASETS_SUFFIX "_Training_Datasets"
+
 struct DatasetRow {
-  int mId;
+  int mId = DONT_EXIST_INT();
   std::string mDatasetName;
-  int mProjectId;
+  int mProjectId = DONT_EXIST_INT();
   std::string mDescription;
-  bool mPublicDS;
+  bool mPublicDS = false;
+  int mType = DONT_EXIST_INT();
+
+  // Search covers the files in a project's own datasets. Feature group files sit in the
+  // feature store's Hive database and training dataset files in <project>_Training_Datasets,
+  // so neither dataset is indexed. A row that was not found is not indexed either.
+  bool isIndexed(const std::string& projectName) const {
+    return mType == DATASET_TYPE_DATASET && mDatasetName != projectName + TRAINING_DATASETS_SUFFIX;
+  }
 
   static std::string to_delete_json(std::string index, Int64 inodeId) {
     rapidjson::StringBuffer sbOp;
@@ -114,6 +126,7 @@ public:
     addColumn("projectId");
     addColumn("description");
     addColumn("public_ds");
+    addColumn("dstype");
   }
 
   DatasetRow getRow(NdbRecAttr* values[]) {
@@ -123,6 +136,7 @@ public:
     row.mProjectId = values[2]->int32_value();
     row.mDescription = get_string(values[3]);
     row.mPublicDS = values[4]->int8_value() == 1;
+    row.mType = values[5]->int32_value();
     return row;
   }
 
@@ -155,22 +169,6 @@ public:
     key[2] = projectId;
     return doRead(connection, "projectId_name", key);
   }
-
-  // This method should be avoided as much as possible since it triggers an index scan - but for hive/featurestore this is the only way
-  DatasetVec getByName(Ndb* connection, std::string name) {
-    AnyMap key;
-    key[1] = name;
-    return doRead(connection, "dataset_name", key);
-  }
-
-protected:
-
-  void applyConditionOnGetAll(NdbScanFilter& filter) {
-    filter.begin(NdbScanFilter::AND);
-    filter.eq(getColumnIdInDB("searchable"), (Uint32) 1);
-    filter.end();
-  }
-
 };
 
 #endif /* DATASETTABLE_H */

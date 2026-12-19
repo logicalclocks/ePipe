@@ -85,25 +85,34 @@ void Reindexer::run() {
   INodeRow projectsInode = inodesTable.getProjectsInode(conn);
   while (projectsTable.next()) {
     ProjectRow project = projectsTable.currRow();
+    projects++;
     //assumption is project dirs have parentId = partitionId
     INodeRow projectInode = inodesTable.get(conn, projectsInode.mId, project.mProjectName, projectsInode.mId);
-    if (project.mProjectName == projectInode.mName && projectsInode.mId == projectInode.mParentId) {
-      eBulk bulk;
-      bulk.push(Utils::getCurrentTime(), project.to_upsert_json(mSearchIndex, projectInode.mId));
-      mElasticSearch->addData(bulk);
-    } else {
+    if (project.mProjectName != projectInode.mName || projectsInode.mId != projectInode.mParentId) {
       LOG_WARN("Project [" << project.mId << ", " << project.mProjectName
               << "] doesn't have an inode ");
       nonExistentProject++;
+      continue;
     }
-    projects++;
+    eBulk projectBulk;
+    projectBulk.push(Utils::getCurrentTime(), project.to_upsert_json(mSearchIndex, projectInode.mId));
+    mElasticSearch->addData(projectBulk);
 
     DatasetVec projectDatasets = datasetsTable.getByProjectId(metaConn, project.mId);
     for (DatasetVec::iterator datasetIt = projectDatasets.begin(); datasetIt != projectDatasets.end(); ++datasetIt) {
       DatasetRow dataset = *datasetIt;
+      if (!dataset.isIndexed(project.mProjectName)) {
+        LOG_INFO("Skip Dataset " << dataset.mDatasetName << ": not indexed");
+        continue;
+      }
 
       //assumption is dataset dirs have parentId = partitionId
       INodeRow datasetInode = inodesTable.get(conn, projectInode.mId, dataset.mDatasetName, projectInode.mId);
+      // Live indexing follows hdfs_metadata_log, which HopsFS writes only for meta-enabled datasets.
+      if (datasetInode.mName != dataset.mDatasetName || !datasetInode.mMetaEnabled) {
+        LOG_INFO("Skip Dataset " << dataset.mDatasetName << ": no directory with metadata enabled");
+        continue;
+      }
 
       eBulk bulk;
       bulk.push(Utils::getCurrentTime(), dataset.to_upsert_json(mSearchIndex, datasetInode.mId));

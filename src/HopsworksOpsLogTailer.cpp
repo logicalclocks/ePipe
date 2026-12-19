@@ -51,8 +51,17 @@ void HopsworksOpsLogTailer::handleDataset(ptime arrivalTime, eBulk &bulk, Hopswo
     DatasetProjectSCache::getInstance().removeDatasetByInodeId(logEvent.mInodeId);
   } else {
     DatasetRow dataset = DatasetProjectSCache::getInstance().loadDatasetFromId(logEvent.mOpId, mNdbConnection, mDatasetTable);
-    json = dataset.to_upsert_json(mSearchIndex, logEvent.mDatasetINodeId);
-    eventType = logEvent.mOpType == HopsworksAdd ? eEvent::EventType::AddEvent : eEvent::EventType::UpdateEvent;
+    ProjectRow project = DatasetProjectSCache::getInstance().loadProjectFromId(dataset.mProjectId, mNdbConnection, mProjectTable);
+    if (dataset.isIndexed(project.mProjectName)) {
+      json = dataset.to_upsert_json(mSearchIndex, logEvent.mDatasetINodeId);
+      eventType = logEvent.mOpType == HopsworksAdd ? eEvent::EventType::AddEvent : eEvent::EventType::UpdateEvent;
+    } else {
+      // Hopsworks logs the feature store's Hive database as a searchable dataset, and the
+      // dataset may be gone by the time ePipe reads the log.
+      LOG_DEBUG("Dataset " << dataset.mDatasetName << " is not indexed, deleting " << logEvent.mDatasetINodeId);
+      json = DatasetRow::to_delete_json(mSearchIndex, logEvent.mDatasetINodeId);
+      eventType = eEvent::EventType::DeleteEvent;
+    }
   }
   bulk.push(mHopsworksLogTable.getLogRemovalHandler(logEvent), arrivalTime, json, eventType, eEvent::AssetType::Dataset);
 }
@@ -66,8 +75,13 @@ void HopsworksOpsLogTailer::handleProject(ptime arrivalTime, eBulk &bulk, Hopswo
     DatasetProjectSCache::getInstance().removeProjectByInodeId(logEvent.mInodeId);
   } else {
     ProjectRow project = DatasetProjectSCache::getInstance().loadProjectFromId(logEvent.mOpId, mNdbConnection, mProjectTable);
-    json = project.to_upsert_json(mSearchIndex, logEvent.mInodeId);
-    eventType = logEvent.mOpType == HopsworksAdd ? eEvent::EventType::AddEvent : eEvent::EventType::UpdateEvent;
+    if (project.mId == logEvent.mOpId) {
+      json = project.to_upsert_json(mSearchIndex, logEvent.mInodeId);
+      eventType = logEvent.mOpType == HopsworksAdd ? eEvent::EventType::AddEvent : eEvent::EventType::UpdateEvent;
+    } else {
+      json = ProjectRow::to_delete_json(mSearchIndex, logEvent.mInodeId);
+      eventType = eEvent::EventType::DeleteEvent;
+    }
   }
   bulk.push(mHopsworksLogTable.getLogRemovalHandler(logEvent), arrivalTime, json, eventType, eEvent::AssetType::Project);
 }

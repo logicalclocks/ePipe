@@ -6,8 +6,8 @@ the OpenSearch bulk API and records what ePipe sends.
 
 | Scenario | Checks |
 |----------|--------|
-| `fs` | `ops_log` project and dataset docs; `hdfs_metadata_log` add, xattr add, update and delete; startup recovery of a log row written while ePipe was down; Latin-1 file names; binary xattr values; configured as in a pod, with OpenSearch by host name, the password from `EPIPE_PASSWORD` and the log on stdout |
-| `reindex` | `reindex = true` indexes the project, dataset, files and xattrs |
+| `fs` | `ops_log` project and dataset docs; `hdfs_metadata_log` add, xattr add, update and delete; startup recovery of a log row written while ePipe was down; Latin-1 file names; binary xattr values; no docs for the training datasets, the feature store or a feature group file; `ops_log` rows of a deleted dataset and project; a file moved out of the training datasets indexed in full; configured as in a pod, with OpenSearch by host name, the password from `EPIPE_PASSWORD` and the log on stdout |
+| `reindex` | `reindex = true` indexes the project, the dataset with metadata enabled, its files and xattrs, and skips the training datasets, the feature store, a dataset with metadata off and a dataset row without a directory |
 | `fallback` | inode lookups by id fall back to `inode_idx` when `inode_id_unique` is missing |
 | `hive3` | the Hive cleaner removes the rows a dropped table leaves behind in the Hopsworks Hive 3 metastore schema |
 | `hive4` | the Hive cleaner runs against a Hive 4 metastore and keeps running when Hive drops its own rows |

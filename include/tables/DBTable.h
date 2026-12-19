@@ -237,7 +237,9 @@ TableRow DBTable<TableRow>::doRead(Ndb* connection, AnyMap& any) {
   applyConditionOnOperation(mCurrentOperation, any);
   mCurrentRow = getColumnValues(mCurrentOperation);
   executeTransaction(mCurrentTransaction, NdbTransaction::Commit);
-  TableRow row = getRow(mCurrentRow);
+  // A missing row leaves the transaction committed and the operation with error 626, whose
+  // values are undefined: a default row stands in for it.
+  TableRow row = mCurrentOperation->getNdbError().code == 626 ? TableRow() : getRow(mCurrentRow);
   close();
   return row;
 }

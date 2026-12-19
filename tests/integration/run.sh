@@ -159,6 +159,11 @@ unset EPIPE_PASSWORD EPIPE_METRICS_SERVICE_HOST
 sql hopsworks -e "
 INSERT INTO ops_log (op_id, op_on, op_type, project_id, dataset_id, inode_id) VALUES (119, 1, 0, 119, 3, 3), (1001, 0, 0, 119, 4, 4);"
 wait_for "select count(*) from hopsworks.ops_log" 0 "ops_log consumed"
+# The training datasets and feature store datasets, a dataset and a project deleted before ePipe read the log.
+sql hopsworks -e "
+INSERT INTO ops_log (op_id, op_on, op_type, project_id, dataset_id, inode_id)
+VALUES (1002, 0, 0, 119, 7, 7), (1003, 0, 0, 119, 12, 12), (9999, 0, 0, 119, 20, 20), (9998, 1, 0, 9998, 21, 21);"
+wait_for "select count(*) from hopsworks.ops_log" 0 "ops_log of excluded and deleted datasets consumed"
 sql hops -e "
 INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name)
 VALUES (4, 5, 1, 4, 4, 'café.csv', 0, 4, 4, 'café.csv');"
@@ -178,6 +183,17 @@ sql hops -e "
 INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name)
 VALUES (4, 5, 4, 4, 4, 'café.csv', 1, 4, 4, 'café.csv');"
 wait_for "select count(*) from hops.hdfs_metadata_log" 0 "delete consumed"
+sql hops -e "
+INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name)
+VALUES (7, 8, 1, 7, 7, 'td.csv', 0, 7, 7, 'td.csv'),
+       (12, 13, 1, 12, 12, 'part-0.parquet', 0, 12, 12, 'part-0.parquet');"
+wait_for "select count(*) from hops.hdfs_metadata_log" 0 "training dataset and feature group files consumed"
+# td.csv moves into ds. HopsFS logs a ChangeDataset under ds, as both datasets have metadata enabled.
+sql hops -e "
+UPDATE hdfs_inodes SET partition_id = 4, parent_id = 4 WHERE id = 8;
+INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name)
+VALUES (4, 8, 2, 4, 4, 'td.csv', 4, 4, 4, 'td.csv');"
+wait_for "select count(*) from hops.hdfs_metadata_log" 0 "move into ds consumed"
 sleep 1
 stop_epipe
 python3 -I "$HERE/check.py" fs "$WORK/bulk.jsonl" || FAILED=1

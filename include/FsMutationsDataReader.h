@@ -28,6 +28,8 @@
 #include "tables/XAttrTable.h"
 #include "DatasetProjectCache.h"
 
+typedef boost::unordered_map<Int64, bool> DatasetsIndexed;
+
 class FsMutationsDataReader : public NdbDataReader<FsMutationRow, MConn> {
 public:
   FsMutationsDataReader(MConn connection, const bool hopsworks, const int lru_cap, const std::string search_index);
@@ -42,7 +44,7 @@ private:
 
   virtual void processAddedandDeleted(Fmq* data_batch, eBulk& bulk);
 
-  void createJSON(Fmq* pending, INodeMap& inodes, XAttrMap& xattrs, eBulk& bulk);
+  void createJSON(Fmq* pending, INodeMap& inodes, XAttrMap& xattrs, DatasetsIndexed& indexed, eBulk& bulk);
 };
 
 class FsMutationsDataReaders : public NdbDataReaders<FsMutationRow, MConn>{
