@@ -113,20 +113,20 @@ void Notifier::matchIndexToDatabase() {
     boost::this_thread::sleep(boost::posix_time::seconds(5));
   }
 
-  if (builtFrom == fileSystem) {
+  // The index is derived from what RonDB holds, so rebuilding it from the same file system loses nothing.
+  bool sameFileSystem = builtFrom == fileSystem;
+  if (sameFileSystem && index.holdsCurrentDocuments()) {
     LOG_INFO("Index " << index.getName() << " was built from HopsFS block pool " << *fileSystem
              << ", which RonDB holds");
-  } else if (!builtFrom && !mReindex) {
-    LOG_INFO("Index " << index.getName() << " records no file system: marked as built from HopsFS block pool "
-             << *fileSystem);
-    index.setBuiltFrom(*fileSystem);
-  } else if (!mReindex) {
+  } else if (builtFrom && !sameFileSystem && !mReindex) {
     LOG_FATAL("RonDB holds HopsFS block pool " << *fileSystem << ", while index " << index.getName()
               << " was built from block pool " << *builtFrom << ": RonDB was initially restarted or "
               "installed anew, and holds another file system. " << restart);
   } else {
     LOG_INFO("Rebuilding index " << index.getName() << " from HopsFS block pool " << *fileSystem
-             << (builtFrom ? " in place of block pool " + *builtFrom : std::string()));
+             << (!builtFrom ? std::string(": it records no file system")
+                 : sameFileSystem ? std::string(": its documents are from another version of ePipe")
+                 : " in place of block pool " + *builtFrom));
     Ndb* hopsworks = create_ndb_connection(mMetaDatabaseName);
     index.recreate();
     Reindexer reindexer(hops, hopsworks, mElasticClientConfig, mElasticSearchIndex, mElasticBatchsize,

@@ -26,6 +26,7 @@
 #include "FsMutationsLogTable.h"
 #include "DocType.h"
 #include "Cache.h"
+#include <boost/algorithm/string/case_conv.hpp>
 
 struct INodeRow {
   Int64 mParentId = DONT_EXIST_INT64();
@@ -33,6 +34,8 @@ struct INodeRow {
   Int64 mPartitionId = DONT_EXIST_INT64();
   Int64 mId = DONT_EXIST_INT64();
   Int64 mSize;
+  // Milliseconds since the epoch.
+  Int64 mModificationTime = 0;
   int mUserId;
   int mGroupId;
   std::string mUserName;
@@ -48,6 +51,15 @@ struct INodeRow {
 
   bool has_xattrs(){
     return mNumUserXAttrs > 0 ||  mNumSysXAttrs > 0;
+  }
+
+  // What follows the last dot, lower case; none for a directory or for a name such as .bashrc.
+  std::string extension() const {
+    std::string::size_type dot = mName.rfind('.');
+    if (mIsDir || dot == std::string::npos || dot == 0 || dot + 1 == mName.size()) {
+      return "";
+    }
+    return boost::algorithm::to_lower_copy(mName.substr(dot + 1));
   }
   
   static std::string to_delete_json(std::string index, Int64 inodeId) {
@@ -132,6 +144,16 @@ struct INodeRow {
     docWriter.String("size");
     docWriter.Int64(mSize);
 
+    docWriter.String("modification_time");
+    docWriter.Int64(mModificationTime);
+
+    docWriter.String("is_dir");
+    docWriter.Bool(mIsDir);
+
+    // An empty extension is written too, so an update replaces the one of a renamed file.
+    docWriter.String("extension");
+    docWriter.String(extension().c_str());
+
     docWriter.String("user");
     docWriter.String(mUserName.c_str());
 
@@ -176,6 +198,7 @@ public:
     addColumn("num_user_xattrs");
     addColumn("num_sys_xattrs");
     addColumn("meta_enabled");
+    addColumn("modification_time");
   }
 
   INodeRow getRow(NdbRecAttr* values[]) {
@@ -192,6 +215,7 @@ public:
     row.mNumUserXAttrs = values[9]->int8_value();
     row.mNumSysXAttrs = values[10]->int8_value();
     row.mMetaEnabled = values[11]->isNULL() == 0 && values[11]->int8_value() == 1;
+    row.mModificationTime = values[12]->isNULL() == 0 ? values[12]->int64_value() : 0;
     return row;
   }
 
@@ -202,12 +226,15 @@ public:
     INodeVec inodes = doRead(connection, "c1", key, partitionId);
     INodeVec results;
     for(INodeVec::iterator it = inodes.begin(); it!=inodes.end(); ++it){
-      INodeRow row = *it;
-      row.mUserName = mUsersTable.get(connection, row.mUserId).mName;
-      row.mGroupName = mGroupsTable.get(connection, row.mGroupId).mName;
-      results.push_back(row);
+      results.push_back(withOwner(connection, *it));
     }
     return results;
+  }
+
+  INodeRow withOwner(Ndb* connection, INodeRow row) {
+    row.mUserName = mUsersTable.get(connection, row.mUserId).mName;
+    row.mGroupName = mGroupsTable.get(connection, row.mGroupId).mName;
+    return row;
   }
 
   //quite expensive - use rarely - used to get the Projects inode

@@ -66,17 +66,18 @@ While RonDB is unavailable, reads, log deletions and subscriptions wait and retr
 The index and the file system
 =============================
 
-The `_meta` of the `projects` index mapping records the HopsFS file system the index was built from: the block pool id HopsFS created when it was formatted, which it keeps in `hdfs_variables`. The id stays with HopsFS's metadata through upgrades, backups and restores; a new file system has a new one. At start, before it follows the logs, ePipe compares the two:
+The `_meta` of the `projects` index mapping records the HopsFS file system the index was built from, `epipe.hopsfs_block_pool`: the block pool id HopsFS created when it was formatted, which it keeps in `hdfs_variables`. The id stays with HopsFS's metadata through upgrades, backups and restores; a new file system has a new one. It also records `epipe.documents`, the version of the documents ePipe writes: 2 since inode documents carry `modification_time` (epoch ms), `extension` (lower case, empty for a directory or a name without one), `is_dir`, and `name.sort` for sorting by name. At start, before it follows the logs, ePipe compares them:
 
 | RonDB holds | The index was built from | ePipe |
 |-------------|--------------------------|-------|
-| a file system | the same one | carries on |
-| a file system | nothing recorded: a new index, or one an older ePipe built | records the file system and carries on; with `reindex = true`, rebuilds the index |
+| a file system | the same one, documents of this version | carries on |
+| a file system | the same one, documents of another version | rebuilds the index |
+| a file system | nothing recorded: a missing index, or one an older ePipe built | rebuilds the index |
 | a file system | another one | exits; with `reindex = true`, rebuilds the index |
 | no file system yet | nothing recorded | waits for HopsFS to be formatted |
 | no file system | a file system | exits; with `reindex = true`, waits for HopsFS to be formatted and rebuilds the index |
 
-A rebuild deletes the index, creates it again from its template, writes its documents from RonDB, records the file system, and then follows the logs. `reindex = true` can stay set: an index built from the file system that RonDB holds is not rebuilt. To rebuild one anyway, delete the index and start ePipe with `reindex = true`.
+A rebuild deletes the index, creates it again from its template and the fields ePipe writes, writes its documents from RonDB, records the file system and the version, and then follows the logs. The index holds nothing RonDB does not, so a rebuild from the same file system loses nothing; search results are incomplete while it runs. `reindex = true` can stay set: an index built from the file system that RonDB holds is not rebuilt. To rebuild one anyway, delete the index and restart ePipe.
 
 An initial restart of RonDB loses its data, and with it the events ePipe defined. A cluster failure otherwise keeps them, so when ePipe subscribes again after one and finds its event gone, it exits. Then either:
 

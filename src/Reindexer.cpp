@@ -115,6 +115,9 @@ void Reindexer::run() {
 
       eBulk bulk;
       bulk.push(datasetInode.mId, Utils::getCurrentTime(), dataset.to_upsert_json(mSearchIndex, datasetInode.mId));
+      // The same document, with what the directory holds: its name, owner and modification time.
+      bulk.push(datasetInode.mId, Utils::getCurrentTime(), inodesTable.withOwner(conn, datasetInode)
+          .to_create_json(mSearchIndex, datasetInode.mId, dataset.mProjectId));
       mElasticSearch->addData(bulk);
 
       dsInfoMap[datasetInode.mId] = DatasetInfo(dataset.mProjectId, dataset.mDatasetName);

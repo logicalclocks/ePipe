@@ -24,6 +24,7 @@ VALUES (0, 0, '', 1, 1, 1, 0, 1, 1, 0, 0, 0),
        (12, 12, 'part-0.parquet', 13, 2, 2, 10, 0, 0, 0, 1, 0),
        (3, 3, 'Logs', 14, 2, 2, 0, 0, 1, 0, 0, 0),
        (14, 14, 'run.log', 15, 2, 2, 10, 0, 0, 0, 1, 0);
+UPDATE hdfs_inodes SET modification_time = 1700000000123 WHERE id = 5;
 -- Written before ePipe starts, so only startup recovery can pick it up.
 INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name)
 VALUES (4, 6, 1, 4, 4, 'data.csv', 0, 4, 4, 'data.csv');

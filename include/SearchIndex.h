@@ -29,8 +29,9 @@
 
 /*
  * The search index as a whole. The _meta of its mapping records the HopsFS file system it was
- * built from. Every call waits for OpenSearch while it is unreachable, and exits on an answer
- * other than the ones it expects, such as a permission ePipe's user lacks.
+ * built from and the version of the documents in it. Every call waits for OpenSearch while it is
+ * unreachable, and exits on an answer other than the ones it expects, such as a permission ePipe's
+ * user lacks.
  */
 class SearchIndex {
 public:
@@ -52,6 +53,14 @@ public:
     return boost::none;
   }
 
+  // False for a missing or unmarked index, and for one written by an ePipe whose documents differ.
+  bool holdsCurrentDocuments() {
+    rapidjson::Document meta = getMeta();
+    return meta.IsObject() && meta.HasMember(META_KEY) && meta[META_KEY].IsObject()
+        && meta[META_KEY].HasMember(DOCUMENTS) && meta[META_KEY][DOCUMENTS].IsInt()
+        && meta[META_KEY][DOCUMENTS].GetInt() == DOCUMENTS_VERSION;
+  }
+
   // Creates the index if it is missing, and keeps what else its _meta holds.
   void setBuiltFrom(const std::string& blockPoolId) {
     rapidjson::Document meta = getMeta();
@@ -64,6 +73,7 @@ public:
     rapidjson::Document::AllocatorType& allocator = meta.GetAllocator();
     rapidjson::Value epipe(rapidjson::kObjectType);
     epipe.AddMember(rapidjson::StringRef(BLOCK_POOL), rapidjson::Value(blockPoolId.c_str(), allocator), allocator);
+    epipe.AddMember(rapidjson::StringRef(DOCUMENTS), DOCUMENTS_VERSION, allocator);
     meta.RemoveMember(META_KEY);
     meta.AddMember(rapidjson::StringRef(META_KEY), epipe, allocator);
 
@@ -81,6 +91,21 @@ public:
 private:
   static constexpr const char* META_KEY = "epipe";
   static constexpr const char* BLOCK_POOL = "hopsfs_block_pool";
+  static constexpr const char* DOCUMENTS = "documents";
+  // Raised when the documents gain or change a field, so that an index built before is rebuilt.
+  // 2: modification_time, extension, is_dir and name.sort.
+  static constexpr int DOCUMENTS_VERSION = 2;
+  // The fields of DOCUMENTS_VERSION 2, sent when ePipe creates the index: the projects index
+  // template of the olk chart has them too, but an upgrade can start ePipe before it is replaced.
+  static constexpr const char* CREATE_BODY = R"({
+    "settings": {"analysis": {"normalizer": {"epipe_lowercase": {"type": "custom", "filter": ["lowercase"]}}}},
+    "mappings": {"properties": {
+      "name": {"type": "text", "fields": {"sort": {"type": "keyword", "normalizer": "epipe_lowercase", "ignore_above": 1024}}},
+      "modification_time": {"type": "date", "format": "epoch_millis"},
+      "extension": {"type": "keyword"},
+      "is_dir": {"type": "boolean"}
+    }}
+  })";
 
   HttpClient mClient;
   const std::string mIndex;
@@ -107,7 +132,7 @@ private:
   }
 
   void create() {
-    HttpResponse response = send(http::verb::put, "/" + mIndex, "", {200, 400});
+    HttpResponse response = send(http::verb::put, "/" + mIndex, CREATE_BODY, {200, 400});
     if (response.mCode == 400 && response.mResponse.find("resource_already_exists_exception") == std::string::npos) {
       LOG_FATAL("OpenSearch refused to create " << mIndex << ": " << response.mResponse);
     }

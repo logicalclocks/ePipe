@@ -64,10 +64,21 @@ def fs(ops):
 
 
 def reindex(ops):
-    ids = sorted(i for a, i, d in ops if a == "update" and d.get("doc_type"))
+    ids = sorted({i for a, i, d in ops if a == "update" and d.get("doc_type")})
     return all([
         expect(ids == [3, 4, 5, 6, 8], "only the project, ds and its files reindexed"),
         expect(any(i == 5 and "xattr" in d for a, i, d in ops if d), "xattr reindexed"),
+    ])
+
+
+def upgrade(ops):
+    return all([
+        expect(inode_doc(ops, 5, name="café.csv", modification_time=1700000000123, extension="csv", is_dir=False),
+               "a file carries its modification time, extension and is_dir"),
+        expect(inode_doc(ops, 6, extension="csv", modification_time=0), "a NULL modification time written as 0"),
+        expect(any(i == 4 and d.get("doc_type") == "ds" and d.get("name") == "ds" and d.get("is_dir") is True
+                   and d.get("extension") == "" and d.get("user") == "demo__meb10000" for a, i, d in ops if d),
+               "a dataset's own document carries its name, owner, is_dir and no extension"),
     ])
 
 
@@ -106,5 +117,5 @@ def initial(ops):
 
 
 ops = operations(sys.argv[2])
-sys.exit(0 if {"fs": fs, "reindex": reindex, "fallback": fallback, "backlog": backlog, "lost": lost,
+sys.exit(0 if {"fs": fs, "reindex": reindex, "upgrade": upgrade, "fallback": fallback, "backlog": backlog, "lost": lost,
                "restart": restart, "initial": initial}[sys.argv[1]](ops) else 1)
