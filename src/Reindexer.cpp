@@ -73,7 +73,6 @@ void Reindexer::run() {
   ProjectTable projectsTable(mLRUCap);
   INodeTable inodesTable(mLRUCap);
   DatasetTable datasetsTable(mLRUCap);
-  XAttrTable xAttrTable;
 
   int projects = 0;
   int nonExistentProject = 0;
@@ -141,33 +140,9 @@ void Reindexer::run() {
     int projectId = mapIt->second.mProjectId;
     LOG_INFO("Copy Dataset " << mapIt->second.mName  << " [" << datasetInodeId << "]");
 
-    IQueue dirs;
-    dirs.push(datasetInodeId);
     datasetInodeIds.insert(datasetInodeId);
-    int datasetInodes = 0;
-    while (!dirs.empty()) {
-      Int64 dirInodeId = dirs.front();
-      dirs.pop();
-      LOG_DEBUG("Copy Dir " << dirInodeId << " : remaining " << dirs.size() << " dirs");
-      //The partition id is the parent id for all files and directories under project subtree
-      INodeVec inodes = inodesTable.getByParentId(conn, dirInodeId, dirInodeId);
-      eBulk bulk;
-      for (INodeVec::iterator it = inodes.begin(); it != inodes.end(); ++it) {
-        INodeRow inode = *it;
-        if (inode.mIsDir) {
-          dirs.push(inode.mId);
-        }
-
-        if(inode.has_xattrs()){
-          inodesWithXAttrs.insert(inode.mId);
-        }
-
-        bulk.push(inode.mId, Utils::getCurrentTime(), inode.to_create_json(mSearchIndex, datasetInodeId, projectId));
-        totalInodes++;
-        datasetInodes++;
-      }
-      mElasticSearch->addData(bulk);
-    }
+    int datasetInodes = copyFiles(inodesTable, datasetInodeId, projectId, inodesWithXAttrs);
+    totalInodes += datasetInodes;
     datasetStats.push_back(DatasetInodes(datasetInodeId, datasetInodes));
     datasets++;
     LOG_INFO("Dataset[" << datasetInodeId << "] " << datasets << "/" << totalDatasets
@@ -184,40 +159,96 @@ void Reindexer::run() {
     LOG_INFO("Dataset [ " << dsi.mDatasetId << ", " << dsInfoMap[dsi.mDatasetId].mName << " ] has " << dsi.mTotalNumberOfInodes << " files/dirs.");
   }
 
-  int numXAttrs = 0;
-  int nonExistentXAttrs = 0;
-  int nonExistentXAttrsForDatasets = 0;
-  for(ULSet::iterator it = inodesWithXAttrs.begin(); it != inodesWithXAttrs
-  .end(); ++it){
-    Int64 inodeId = *it;
-    eBulk bulk;
-    XAttrVec xattrs = xAttrTable.getByInodeId(conn, inodeId);
-    for(XAttrVec::iterator xit = xattrs.begin(); xit != xattrs.end(); ++xit){
-      XAttrRow xAttrRow = *xit;
-      if(xAttrRow.mInodeId == inodeId){
-        bulk.push(xAttrRow.mInodeId, Utils::getCurrentTime(), xAttrRow.to_upsert_json(mSearchIndex));
-      }else{
-        if(datasetInodeIds.find(inodeId) == datasetInodeIds.end()){
-          LOG_WARN("XAttrs doesn't exists for [" << inodeId << "] - " << xAttrRow.to_string());
-          nonExistentXAttrs++;
-        }else{
-          LOG_DEBUG("Dataset [" << inodeId << "] does not have Xattrs attached");
-          nonExistentXAttrsForDatasets++;
-        }
-      }
-      mElasticSearch->addData(bulk);
-      numXAttrs++;
-    }
-  }
-
-  LOG_INFO((numXAttrs - nonExistentXAttrs - nonExistentXAttrsForDatasets) << " XAttrs added, "
-  << nonExistentXAttrs << " doesn't exists");
+  copyXAttrs(inodesWithXAttrs, datasetInodeIds);
 
   mElasticSearch->shutdown();
   mElasticSearch->waitToFinish();
   LOG_INFO((projects + datasets + totalInodes - nonExistentProject) << " documents were added to Elasticsearch "
           << "(" << (projects - nonExistentProject) << " projects, " << datasets << " datasets, " << totalInodes << " files/dirs)");
   LOG_INFO("Reindexing done in " << Utils::getTimeDiffInMilliseconds(start, Utils::getCurrentTime()) << " msec");
+}
+
+void Reindexer::runDataset(Int64 datasetInodeId, int projectId) {
+  INodeTable inodesTable(mLRUCap);
+  INodeRow datasetInode = inodesTable.getByInodeId(mHopsConnection, datasetInodeId);
+  // Without metadata on, HopsFS logs none of the dataset's changes and its documents would go stale.
+  if (datasetInode.mId != datasetInodeId || !datasetInode.mMetaEnabled) {
+    return;
+  }
+  ptime start = Utils::getCurrentTime();
+  mElasticSearch->start();
+  eBulk bulk;
+  bulk.push(datasetInode.mId, Utils::getCurrentTime(),
+      datasetInode.to_create_json(mSearchIndex, datasetInodeId, projectId));
+  mElasticSearch->addData(bulk);
+  ULSet inodesWithXAttrs;
+  int files = copyFiles(inodesTable, datasetInodeId, projectId, inodesWithXAttrs);
+  ULSet datasetInodeIds;
+  datasetInodeIds.insert(datasetInodeId);
+  copyXAttrs(inodesWithXAttrs, datasetInodeIds);
+  mElasticSearch->shutdown();
+  mElasticSearch->waitToFinish();
+  LOG_INFO("Dataset " << datasetInode.mName << " [" << datasetInodeId << "] indexed with the " << files
+           << " files/directories already in it in " << Utils::getTimeDiffInMilliseconds(start, Utils::getCurrentTime())
+           << " msec");
+}
+
+int Reindexer::copyFiles(INodeTable& inodesTable, Int64 datasetInodeId, int projectId, ULSet& inodesWithXAttrs) {
+  // Each directory with the directory right below the dataset that holds it.
+  std::queue<std::pair<Int64, std::string>> dirs;
+  dirs.push(std::make_pair(datasetInodeId, std::string()));
+  int copied = 0;
+  while (!dirs.empty()) {
+    Int64 dirInodeId = dirs.front().first;
+    std::string topDir = dirs.front().second;
+    dirs.pop();
+    LOG_DEBUG("Copy Dir " << dirInodeId << " : remaining " << dirs.size() << " dirs");
+    //The partition id is the parent id for all files and directories under project subtree
+    INodeVec inodes = inodesTable.getByParentId(mHopsConnection, dirInodeId, dirInodeId);
+    eBulk bulk;
+    for (INodeVec::iterator it = inodes.begin(); it != inodes.end(); ++it) {
+      INodeRow inode = *it;
+      inode.mTopDir = dirInodeId != datasetInodeId ? topDir : inode.mIsDir ? inode.mName : "";
+      if (inode.mIsDir) {
+        dirs.push(std::make_pair(inode.mId, inode.mTopDir));
+      }
+      if (inode.has_xattrs()) {
+        inodesWithXAttrs.insert(inode.mId);
+      }
+      bulk.push(inode.mId, Utils::getCurrentTime(), inode.to_create_json(mSearchIndex, datasetInodeId, projectId));
+      copied++;
+    }
+    mElasticSearch->addData(bulk);
+  }
+  return copied;
+}
+
+void Reindexer::copyXAttrs(const ULSet& inodesWithXAttrs, const ULSet& datasetInodeIds) {
+  XAttrTable xAttrTable;
+  int numXAttrs = 0;
+  int nonExistentXAttrs = 0;
+  int nonExistentXAttrsForDatasets = 0;
+  for (ULSet::const_iterator it = inodesWithXAttrs.begin(); it != inodesWithXAttrs.end(); ++it) {
+    Int64 inodeId = *it;
+    eBulk bulk;
+    XAttrVec xattrs = xAttrTable.getByInodeId(mHopsConnection, inodeId);
+    for (XAttrVec::iterator xit = xattrs.begin(); xit != xattrs.end(); ++xit) {
+      XAttrRow xAttrRow = *xit;
+      if (xAttrRow.mInodeId == inodeId) {
+        bulk.push(xAttrRow.mInodeId, Utils::getCurrentTime(), xAttrRow.to_upsert_json(mSearchIndex));
+      } else if (datasetInodeIds.find(inodeId) == datasetInodeIds.end()) {
+        LOG_WARN("XAttrs doesn't exists for [" << inodeId << "] - " << xAttrRow.to_string());
+        nonExistentXAttrs++;
+      } else {
+        LOG_DEBUG("Dataset [" << inodeId << "] does not have Xattrs attached");
+        nonExistentXAttrsForDatasets++;
+      }
+      mElasticSearch->addData(bulk);
+      numXAttrs++;
+    }
+  }
+  LOG_INFO((numXAttrs - nonExistentXAttrs - nonExistentXAttrsForDatasets) << " XAttrs added, "
+  << nonExistentXAttrs << " doesn't exists");
 }
 
 Reindexer::~Reindexer() {

@@ -20,6 +20,7 @@
 #ifndef REINDEXER_H
 #define REINDEXER_H
 #include "ProjectsElasticSearch.h"
+#include "tables/INodeTable.h"
 
 // Writes a document for every project, indexed dataset and file in it into an empty index.
 class Reindexer {
@@ -30,7 +31,12 @@ public:
   virtual ~Reindexer();
 
   void run();
+  // Writes the documents of one dataset and of the files already in it, as run() does for every dataset; nothing
+  // when the dataset is gone or has metadata off. Returns once OpenSearch has them.
+  void runDataset(Int64 datasetInodeId, int projectId);
 private:
+  int copyFiles(INodeTable& inodesTable, Int64 datasetInodeId, int projectId, ULSet& inodesWithXAttrs);
+  void copyXAttrs(const ULSet& inodesWithXAttrs, const ULSet& datasetInodeIds);
   Ndb* mHopsConnection;
   Ndb* mHopsworksConnection;
   ProjectsElasticSearch* mElasticSearch;

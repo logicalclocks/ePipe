@@ -179,7 +179,14 @@ void Notifier::setup() {
     mhopsworksOpsLogTailer = new HopsworksOpsLogTailer(create_event_ndb_connection(mMetaDatabaseName),
         mPollMaxTimeToWait, mBarrier, CatchUpConf{create_ndb_connection(mMetaDatabaseName), admission, mRecovery,
         static_cast<size_t>(capacity / 2), [this]() { return create_event_ndb_connection(mMetaDatabaseName); }},
-        mProjectsElasticSearch, mLRUCap, mElasticSearchIndex);
+        mProjectsElasticSearch, mLRUCap, mElasticSearchIndex,
+        [this](Int64 datasetInodeId, int projectId) {
+          Ndb* hops = create_ndb_connection(mDatabaseName);
+          Reindexer reindexer(hops, nullptr, mElasticClientConfig, mElasticSearchIndex, mElasticBatchsize,
+                              mElasticIssueTime, mLRUCap);
+          reindexer.runDataset(datasetInodeId, projectId);
+          delete hops;
+        });
   }
 
   if(mStats) {

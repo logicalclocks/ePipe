@@ -80,6 +80,7 @@ void FsMutationsDataReader::createJSON(Fmq* pending, INodeMap& inodes,
       if (mHopsworksEnabled) {
         datasetINodeId = row.mDatasetINodeId;
         projectId = DatasetProjectSCache::getInstance().getProjectId(row.mDatasetINodeId);
+        inode.mTopDir = mInodesTable.topDir(mNdbConnection.hopsConnection, inode, datasetINodeId);
       }
       //FsAdd, FsUpdate, FsRename are handled the same way
       bulk.push(mFSLogTable.getLogRemovalHandler(row), row.mInodeId, row.mEventCreationTime,

@@ -48,6 +48,8 @@ struct INodeRow {
   Int8 mNumSysXAttrs;
   // HopsFS logs mutations under a dataset directory only while this is set.
   bool mMetaEnabled = false;
+  // The directory right below the dataset that holds the inode (INodeTable::topDir).
+  std::string mTopDir;
 
   bool has_xattrs(){
     return mNumUserXAttrs > 0 ||  mNumSysXAttrs > 0;
@@ -154,6 +156,9 @@ struct INodeRow {
     docWriter.String("extension");
     docWriter.String(extension().c_str());
 
+    docWriter.String("top_dir");
+    docWriter.String(mTopDir.c_str());
+
     docWriter.String("user");
     docWriter.String(mUserName.c_str());
 
@@ -185,7 +190,7 @@ class INodeTable : public DBTable<INodeRow> {
 public:
 
   INodeTable(int lru_cap) : DBTable("hdfs_inodes"), mUsersTable(lru_cap),
-  mGroupsTable(lru_cap) {
+  mGroupsTable(lru_cap), mTopDirByParent(lru_cap, "TopDir") {
     addColumn("parent_id");
     addColumn("name");
     addColumn("partition_id");
@@ -229,6 +234,40 @@ public:
       results.push_back(withOwner(connection, *it));
     }
     return results;
+  }
+
+  /*
+   * The name of the directory right below the dataset that holds the inode: in a project's Users dataset, the
+   * member whose home it is. Empty for the dataset itself, for a file in the dataset's root, and when an inode on the
+   * way up is gone. Cached by parent directory, so a renamed top directory keeps its old name here until restart.
+   */
+  std::string topDir(Ndb* connection, const INodeRow& inode, Int64 datasetId) {
+    if (inode.mId == datasetId) {
+      return "";
+    }
+    if (inode.mParentId == datasetId) {
+      return inode.mIsDir ? inode.mName : "";
+    }
+    boost::optional<std::string> known = mTopDirByParent.get(inode.mParentId);
+    if (known) {
+      return *known;
+    }
+    std::string top;
+    Int64 id = inode.mParentId;
+    // HopsFS's own path depth limit; a longer way up means a broken chain.
+    for (int depth = 0; depth < 1000; depth++) {
+      INodeRow dir = getByInodeId(connection, id);
+      if (dir.mId != id) {
+        break;
+      }
+      if (dir.mParentId == datasetId) {
+        top = dir.mName;
+        break;
+      }
+      id = dir.mParentId;
+    }
+    mTopDirByParent.put(inode.mParentId, top);
+    return top;
   }
 
   INodeRow withOwner(Ndb* connection, INodeRow row) {
@@ -355,6 +394,7 @@ public:
 private:
   UserTable mUsersTable;
   GroupTable mGroupsTable;
+  Cache<Int64, std::string> mTopDirByParent;
   boost::optional<bool> mHasUniqueIdIndex;
 
 };

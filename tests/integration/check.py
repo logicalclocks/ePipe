@@ -75,10 +75,28 @@ def upgrade(ops):
     return all([
         expect(inode_doc(ops, 5, name="café.csv", modification_time=1700000000123, extension="csv", is_dir=False),
                "a file carries its modification time, extension and is_dir"),
-        expect(inode_doc(ops, 6, extension="csv", modification_time=0), "a NULL modification time written as 0"),
+        expect(inode_doc(ops, 6, extension="csv", modification_time=0, top_dir=""),
+               "a NULL modification time written as 0, and a file in the dataset's root has no top directory"),
         expect(any(i == 4 and d.get("doc_type") == "ds" and d.get("name") == "ds" and d.get("is_dir") is True
                    and d.get("extension") == "" and d.get("user") == "demo__meb10000" for a, i, d in ops if d),
                "a dataset's own document carries its name, owner, is_dir and no extension"),
+    ])
+
+
+def added(ops):
+    return all([
+        expect(inode_doc(ops, 51, name="cat.png", dataset_id=50, extension="png", modification_time=1700000000501)
+               and inode_doc(ops, 53, name="dog.png", dataset_id=50, project_id=119)
+               and inode_doc(ops, 52, name="2026", is_dir=True),
+               "the files and folders already in photos indexed, a subfolder's too"),
+        expect(inode_doc(ops, 51, top_dir="") and inode_doc(ops, 52, top_dir="2026")
+               and inode_doc(ops, 53, top_dir="2026"),
+               "the walk gives each file and folder the directory right below the dataset that holds it"),
+        expect(inode_doc(ops, 57, top_dir="2026", dataset_id=50),
+               "a file added two directories down gets its top directory by walking up"),
+        expect(any(i == 50 and d.get("doc_type") == "ds" and d.get("name") == "photos" for a, i, d in ops if d),
+               "photos' own document carries its name"),
+        expect(not actions(ops, 55), "nothing in plainset, whose metadata is off, indexed"),
     ])
 
 
@@ -117,5 +135,5 @@ def initial(ops):
 
 
 ops = operations(sys.argv[2])
-sys.exit(0 if {"fs": fs, "reindex": reindex, "upgrade": upgrade, "fallback": fallback, "backlog": backlog, "lost": lost,
+sys.exit(0 if {"fs": fs, "reindex": reindex, "upgrade": upgrade, "added": added, "fallback": fallback, "backlog": backlog, "lost": lost,
                "restart": restart, "initial": initial}[sys.argv[1]](ops) else 1)

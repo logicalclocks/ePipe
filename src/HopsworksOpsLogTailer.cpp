@@ -19,9 +19,11 @@
 
 #include "HopsworksOpsLogTailer.h"
 
-HopsworksOpsLogTailer::HopsworksOpsLogTailer(Ndb *ndb, const int poll_maxTimeToWait, const Barrier barrier, CatchUpConf catchUp, ProjectsElasticSearch *elastic, const int lru_cap, const std::string search_index)
+HopsworksOpsLogTailer::HopsworksOpsLogTailer(Ndb *ndb, const int poll_maxTimeToWait, const Barrier barrier, CatchUpConf catchUp, ProjectsElasticSearch *elastic, const int lru_cap, const std::string search_index,
+    std::function<void(Int64, int)> indexDatasetFiles)
     : TableTailer(ndb, new HopsworksOpsLogTable(), poll_maxTimeToWait, barrier, catchUp),
-      mElasticSearch(elastic), mProjectTable(lru_cap), mDatasetTable(lru_cap), mSearchIndex(search_index){
+      mElasticSearch(elastic), mProjectTable(lru_cap), mDatasetTable(lru_cap), mSearchIndex(search_index),
+      mIndexDatasetFiles(indexDatasetFiles){
 }
 
 void HopsworksOpsLogTailer::handleEvent(NdbDictionary::Event::TableEvent eventType, HopsworksOpRow pre, HopsworksOpRow row){
@@ -59,6 +61,10 @@ void HopsworksOpsLogTailer::handleDataset(ptime arrivalTime, eBulk &bulk, Hopswo
     DatasetRow dataset = DatasetProjectSCache::getInstance().loadDatasetFromId(logEvent.mOpId, mNdbConnection, mDatasetTable);
     ProjectRow project = DatasetProjectSCache::getInstance().loadProjectFromId(dataset.mProjectId, mNdbConnection, mProjectTable);
     if (dataset.isIndexed(project.mProjectName)) {
+      // Before the log row goes with this bulk, so a crash during the walk reads the Add again.
+      if (logEvent.mOpType == HopsworksAdd) {
+        mIndexDatasetFiles(logEvent.mDatasetINodeId, dataset.mProjectId);
+      }
       json = dataset.to_upsert_json(mSearchIndex, logEvent.mDatasetINodeId);
       eventType = logEvent.mOpType == HopsworksAdd ? eEvent::EventType::AddEvent : eEvent::EventType::UpdateEvent;
     } else {
