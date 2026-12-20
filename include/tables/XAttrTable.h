@@ -21,6 +21,7 @@
 #define EPIPE_XATTRTABLE_H
 #include "DBTable.h"
 #include "FsMutationsLogTable.h"
+#include <map>
 
 #define XATTR_FIELD_NAME "xattr"
 
@@ -158,24 +159,6 @@ struct XAttrRow {
     stream << "-------------------------" << std::endl;
     return stream.str();
   }
-private:
-
-  std::string upsert() {
-    rapidjson::Document doc;
-    doc.Parse(getXAttrDoc(true).c_str());
-    rapidjson::Document xattr(&doc.GetAllocator());
-    if (!xattr.Parse(mValue.c_str()).HasParseError()) {
-      doc["doc"][XATTR_FIELD_NAME][mName.c_str()] = xattr.Move();
-      rapidjson::StringBuffer sbDoc;
-      rapidjson::Writer<rapidjson::StringBuffer> docWriter(sbDoc);
-      doc.Accept(docWriter);
-      return std::string(sbDoc.GetString());
-    }
-
-    LOG_DEBUG("XAttr is non json " << mName << "=" << mValue);
-    return getXAttrDoc(false);
-  }
-
   static std::string getDocUpdatePrefix(std::string index, Int64 inodeId){
     rapidjson::StringBuffer sbOp;
     rapidjson::Writer<rapidjson::StringBuffer> opWriter(sbOp);
@@ -194,6 +177,24 @@ private:
     opWriter.EndObject();
 
     return std::string(sbOp.GetString());
+  }
+
+private:
+
+  std::string upsert() {
+    rapidjson::Document doc;
+    doc.Parse(getXAttrDoc(true).c_str());
+    rapidjson::Document xattr(&doc.GetAllocator());
+    if (!xattr.Parse(mValue.c_str()).HasParseError()) {
+      doc["doc"][XATTR_FIELD_NAME][mName.c_str()] = xattr.Move();
+      rapidjson::StringBuffer sbDoc;
+      rapidjson::Writer<rapidjson::StringBuffer> docWriter(sbDoc);
+      doc.Accept(docWriter);
+      return std::string(sbDoc.GetString());
+    }
+
+    LOG_DEBUG("XAttr is non json " << mName << "=" << mValue);
+    return getXAttrDoc(false);
   }
 
   static std::string removeXAttrScript(std::string xattrname){
@@ -293,6 +294,89 @@ private:
 
 typedef std::vector<XAttrRow> XAttrVec;
 typedef boost::unordered_map<std::string, XAttrVec> XAttrMap;
+
+/*
+ * A file's schematized tags. Hopsworks writes one user xattr per schema, tag.<schema>, holding
+ * {"schema_id": <id>, "value": <value as JSON text>}; older versions wrote one xattr "tags" holding
+ * [{"key": <schema>, "value": <value>}]. Both are indexed in the nested field "tags", never under
+ * "xattr", whose dynamic mapping would gain a field per property of every schema.
+ */
+#define TAGS_FIELD_NAME "tags"
+#define TAG_XATTR_PREFIX "tag."
+#define LEGACY_TAGS_XATTR "tags"
+#define USER_XATTR_NAMESPACE 0
+
+inline bool isTagXAttr(Int8 ns, const std::string& name) {
+  return ns == USER_XATTR_NAMESPACE && (name == LEGACY_TAGS_XATTR || name.rfind(TAG_XATTR_PREFIX, 0) == 0);
+}
+
+/*
+ * The update that sets the inode's whole "tags" field from all its xattrs, so that no event drops a sibling tag
+ * and a retry writes the same. A per-schema tag wins over the legacy entry of the same schema; one that is not a
+ * well-formed envelope hides both, as Hopsworks does when it reads them.
+ */
+inline std::string tagsUpdateJson(const std::string& index, Int64 inodeId, const XAttrVec& xattrs) {
+  std::map<std::string, std::pair<int, std::string>> tags;
+  for (const XAttrRow& x : xattrs) {
+    if (x.mNamespace != USER_XATTR_NAMESPACE || x.mName != LEGACY_TAGS_XATTR) {
+      continue;
+    }
+    rapidjson::Document legacy;
+    if (legacy.Parse(x.mValue.c_str()).HasParseError() || !legacy.IsArray()) {
+      continue;
+    }
+    for (const rapidjson::Value& tag : legacy.GetArray()) {
+      if (tag.IsObject() && tag.HasMember("key") && tag["key"].IsString()) {
+        std::string value = tag.HasMember("value") && tag["value"].IsString() ? tag["value"].GetString() : "";
+        tags[tag["key"].GetString()] = std::make_pair(-1, value);
+      }
+    }
+  }
+  for (const XAttrRow& x : xattrs) {
+    if (x.mNamespace != USER_XATTR_NAMESPACE || x.mName.rfind(TAG_XATTR_PREFIX, 0) != 0) {
+      continue;
+    }
+    std::string schema = x.mName.substr(std::string(TAG_XATTR_PREFIX).size());
+    rapidjson::Document envelope;
+    if (envelope.Parse(x.mValue.c_str()).HasParseError() || !envelope.IsObject()
+        || !envelope.HasMember("schema_id") || !envelope["schema_id"].IsInt()
+        || !envelope.HasMember("value") || !envelope["value"].IsString()) {
+      tags.erase(schema);
+      continue;
+    }
+    tags[schema] = std::make_pair(envelope["schema_id"].GetInt(), envelope["value"].GetString());
+  }
+
+  rapidjson::StringBuffer sbDoc;
+  rapidjson::Writer<rapidjson::StringBuffer> docWriter(sbDoc);
+  docWriter.StartObject();
+  docWriter.String("doc");
+  docWriter.StartObject();
+  docWriter.String(TAGS_FIELD_NAME);
+  docWriter.StartArray();
+  for (const auto& tag : tags) {
+    docWriter.StartObject();
+    docWriter.String("schema");
+    docWriter.String(tag.first.c_str());
+    if (tag.second.first >= 0) {
+      docWriter.String("schema_id");
+      docWriter.Int(tag.second.first);
+    }
+    docWriter.String("value");
+    docWriter.String(tag.second.second.c_str());
+    docWriter.EndObject();
+  }
+  docWriter.EndArray();
+  docWriter.EndObject();
+  docWriter.String("doc_as_upsert");
+  docWriter.Bool(true);
+  docWriter.EndObject();
+
+  std::stringstream out;
+  out << XAttrRow::getDocUpdatePrefix(index, inodeId) << std::endl;
+  out << sbDoc.GetString() << std::endl;
+  return out.str();
+}
 typedef boost::unordered_map<std::string, XAttrPartVec> XAttrPartMap;
 
 class XAttrTable : public DBTable<XAttrRowPart> {

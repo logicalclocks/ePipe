@@ -100,6 +100,30 @@ def added(ops):
     ])
 
 
+def last_tags(ops, inode_id):
+    docs = [d for a, i, d in ops if a == "update" and i == inode_id and d and "tags" in d]
+    return docs[-1]["tags"] if docs else None
+
+
+def tags_walk(ops):
+    xattr_names = {k for a, i, d in ops if a == "update" and i == 61 and d and "xattr" in d for k in d["xattr"]}
+    return all([
+        expect(last_tags(ops, 61) == [
+            {"schema": "classification", "schema_id": 5, "value": '{"level":"restricted"}'},
+            {"schema": "owner", "value": '"jim"'}],
+            "the walk indexes a file's tags, a per-schema one over the legacy entry, a malformed one left out"),
+        expect(xattr_names == {"note"}, "only the plain xattr under xattr, never a tag: %s" % sorted(xattr_names)),
+    ])
+
+
+def tags_live(ops):
+    return expect(last_tags(ops, 61) == [
+        {"schema": "classification", "value": "old"},
+        {"schema": "owner", "schema_id": 6, "value": '"ana"'}],
+        "a tag added keeps its siblings, and a removed per-schema tag leaves the legacy entry as HopsFS holds it: %s"
+        % last_tags(ops, 61))
+
+
 def fallback(ops):
     return expect(inode_doc(ops, 6, project_id=119, dataset_id=4), "dataset resolved to its project through inode_idx")
 
@@ -135,5 +159,5 @@ def initial(ops):
 
 
 ops = operations(sys.argv[2])
-sys.exit(0 if {"fs": fs, "reindex": reindex, "upgrade": upgrade, "added": added, "fallback": fallback, "backlog": backlog, "lost": lost,
+sys.exit(0 if {"fs": fs, "reindex": reindex, "upgrade": upgrade, "added": added, "tags-walk": tags_walk, "tags-live": tags_live, "fallback": fallback, "backlog": backlog, "lost": lost,
                "restart": restart, "initial": initial}[sys.argv[1]](ops) else 1)

@@ -232,9 +232,12 @@ void Reindexer::copyXAttrs(const ULSet& inodesWithXAttrs, const ULSet& datasetIn
     Int64 inodeId = *it;
     eBulk bulk;
     XAttrVec xattrs = xAttrTable.getByInodeId(mHopsConnection, inodeId);
+    bool tagged = false;
     for (XAttrVec::iterator xit = xattrs.begin(); xit != xattrs.end(); ++xit) {
       XAttrRow xAttrRow = *xit;
-      if (xAttrRow.mInodeId == inodeId) {
+      if (xAttrRow.mInodeId == inodeId && isTagXAttr(xAttrRow.mNamespace, xAttrRow.mName)) {
+        tagged = true;
+      } else if (xAttrRow.mInodeId == inodeId) {
         bulk.push(xAttrRow.mInodeId, Utils::getCurrentTime(), xAttrRow.to_upsert_json(mSearchIndex));
       } else if (datasetInodeIds.find(inodeId) == datasetInodeIds.end()) {
         LOG_WARN("XAttrs doesn't exists for [" << inodeId << "] - " << xAttrRow.to_string());
@@ -243,8 +246,13 @@ void Reindexer::copyXAttrs(const ULSet& inodesWithXAttrs, const ULSet& datasetIn
         LOG_DEBUG("Dataset [" << inodeId << "] does not have Xattrs attached");
         nonExistentXAttrsForDatasets++;
       }
-      mElasticSearch->addData(bulk);
       numXAttrs++;
+    }
+    mElasticSearch->addData(bulk);
+    if (tagged) {
+      eBulk tagsBulk;
+      tagsBulk.push(inodeId, Utils::getCurrentTime(), tagsUpdateJson(mSearchIndex, inodeId, xattrs));
+      mElasticSearch->addData(tagsBulk);
     }
   }
   LOG_INFO((numXAttrs - nonExistentXAttrs - nonExistentXAttrsForDatasets) << " XAttrs added, "

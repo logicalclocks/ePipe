@@ -82,6 +82,17 @@ void FsMutationsDataReader::createJSON(Fmq* pending, INodeMap& inodes,
         projectId = DatasetProjectSCache::getInstance().getProjectId(row.mDatasetINodeId);
         inode.mTopDir = mInodesTable.topDir(mNdbConnection.hopsConnection, inode, datasetINodeId);
       }
+      // A file or folder moved in from a dataset ePipe does not follow arrives as an Add that already holds
+      // xattrs, of which no xattr event follows.
+      if (row.mOperation == FsAdd && inode.has_xattrs()) {
+        XAttrVec current = mXAttrTable.getByInodeId(mNdbConnection.hopsConnection, row.mInodeId);
+        for (XAttrRow& x : current) {
+          if (!isTagXAttr(x.mNamespace, x.mName)) {
+            bulk.push(nullptr, row.mInodeId, row.mEventCreationTime, x.to_upsert_json(mSearchIndex));
+          }
+        }
+        bulk.push(nullptr, row.mInodeId, row.mEventCreationTime, tagsUpdateJson(mSearchIndex, row.mInodeId, current));
+      }
       //FsAdd, FsUpdate, FsRename are handled the same way
       bulk.push(mFSLogTable.getLogRemovalHandler(row), row.mInodeId, row.mEventCreationTime,
                 inode.to_create_json(mSearchIndex, datasetINodeId, projectId));
@@ -96,6 +107,13 @@ void FsMutationsDataReader::createJSON(Fmq* pending, INodeMap& inodes,
         projectId = DatasetProjectSCache::getInstance().getProjectId(row.mDatasetINodeId);
         datasetName = DatasetProjectSCache::getInstance().getDatasetName(row.mDatasetINodeId);
         projectName = DatasetProjectSCache::getInstance().getProjectName(row.mDatasetINodeId);
+      }
+
+      if (isTagXAttr(row.getNamespace(), row.getXAttrName())) {
+        XAttrVec current = mXAttrTable.getByInodeId(mNdbConnection.hopsConnection, row.mInodeId);
+        bulk.push(mFSLogTable.getLogRemovalHandler(row), row.mInodeId, row.mEventCreationTime,
+                  tagsUpdateJson(mSearchIndex, row.mInodeId, current));
+        continue;
       }
 
       if (!row.requiresReadingXAttr()) {
@@ -120,9 +138,23 @@ void FsMutationsDataReader::createJSON(Fmq* pending, INodeMap& inodes,
         continue;
       }
 
-      for(XAttrVec::iterator it = xattr.begin(); it != xattr.end() ; ++it){
+      XAttrVec plain;
+      for (const XAttrRow& x : xattr) {
+        if (!isTagXAttr(x.mNamespace, x.mName)) {
+          plain.push_back(x);
+        }
+      }
+      // An event for all of an inode's xattrs also carries its tags; they go in one update of "tags", last.
+      bool withTags = row.mOperation == XAttrAddAll || plain.empty();
+      if (withTags) {
+        bulk.push(nullptr, row.mInodeId, row.mEventCreationTime, tagsUpdateJson(mSearchIndex, row.mInodeId, xattr));
+      }
+      if (plain.empty()) {
+        bulk.push(mFSLogTable.getLogRemovalHandler(row), row.mInodeId, row.mEventCreationTime, "");
+      }
+      for(XAttrVec::iterator it = plain.begin(); it != plain.end() ; ++it){
         //only add the clean removal handler to the last event
-        const LogHandler *const logh = std::next(it) != xattr.end() ? nullptr : mFSLogTable.getLogRemovalHandler(row);
+        const LogHandler *const logh = std::next(it) != plain.end() ? nullptr : mFSLogTable.getLogRemovalHandler(row);
         XAttrRow xAttrRow = *it;
         if (xAttrRow.mInodeId ==  row.mInodeId) {
           bulk.push(logh, row.mInodeId, row.mEventCreationTime, xAttrRow.to_upsert_json(mSearchIndex, row.mOperation));

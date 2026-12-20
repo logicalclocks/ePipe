@@ -254,7 +254,7 @@ echo "== Scenario fs: hdfs_metadata_log and ops_log"
 # and an EPIPE_ variable of the kind Kubernetes sets for a Service, which ePipe must ignore.
 export EPIPE_PASSWORD=s3cret EPIPE_METRICS_SERVICE_HOST=10.0.0.1
 # Already current, so the log tests see only what the logs make ePipe write.
-set_meta "{\"epipe\": {\"hopsfs_block_pool\": \"$BP1\", \"documents\": 3}}"
+set_meta "{\"epipe\": {\"hopsfs_block_pool\": \"$BP1\", \"documents\": 4}}"
 start_epipe fs "hopsworks = true" "fs_mutations_tu = 500" "fs_mutations_tu = 5" "fs_mutations_tu = 2" \
   "elastic_addr = localhost:$STUB_PORT" "username = epipe" "log_dir =" "hivecleaner = false"
 unset EPIPE_PASSWORD EPIPE_METRICS_SERVICE_HOST
@@ -338,13 +338,13 @@ echo "== Scenario upgrade: an index built by the previous ePipe, then an unmarke
 set_meta "{\"epipe\": {\"hopsfs_block_pool\": \"$BP2\"}}"
 : > "$WORK/index.jsonl"
 start_epipe upgrade "hopsworks = true" "fs_mutations_tu = 500" "fs_mutations_tu = 5" "fs_mutations_tu = 2"
-for _ in $(seq 1 60); do [ "$(documents)" = 3 ] && break; sleep 1; done
+for _ in $(seq 1 60); do [ "$(documents)" = 4 ] && break; sleep 1; done
 sleep 1
 stop_epipe
 expect_log upgrade "Rebuilding index projects from HopsFS block pool $BP2: its documents are from another version of ePipe" \
   "an index with documents of the previous version rebuilt without reindex = true"
-if [ "$(index_ops)" = "DELETE /projects PUT /projects PUT /projects/_mapping" ] && [ "$(documents)" = 3 ]; then
-  echo "PASS the index emptied, rebuilt and marked with documents 3"
+if [ "$(index_ops)" = "DELETE /projects PUT /projects PUT /projects/_mapping" ] && [ "$(documents)" = 4 ]; then
+  echo "PASS the index emptied, rebuilt and marked with documents 4"
 else
   echo "FAIL index operations: $(cat "$WORK/index.jsonl"), documents '$(documents)'"; FAILED=1
 fi
@@ -354,6 +354,7 @@ body = json.loads(create["body"])
 fields = body["mappings"]["properties"]
 sys.exit(0 if fields["modification_time"]["type"] == "date" and fields["extension"]["type"] == "keyword"
          and fields["is_dir"]["type"] == "boolean" and fields["top_dir"]["type"] == "keyword"
+         and fields["tags"]["type"] == "nested" and fields["tags"]["properties"]["schema"]["type"] == "keyword"
          and fields["name"]["fields"]["sort"]["normalizer"] == "epipe_lowercase"
          and "epipe_lowercase" in body["settings"]["analysis"]["normalizer"] else 1)' "$WORK/index.jsonl"; then
   echo "PASS the index created with the fields ePipe writes"
@@ -401,6 +402,21 @@ stop_epipe
 expect_log added "Dataset photos [50] indexed with the 3 files/directories already in it" \
   "the files already in a dataset with metadata on indexed when it is added"
 python3 -I "$HERE/check.py" added "$WORK/bulk.jsonl" || FAILED=1
+
+echo "== Scenario tags: a file's schematized tags, per schema and legacy, in the nested tags field"
+sql hops < "$HERE/tags.sql"
+sql hopsworks -e "INSERT INTO dataset (id, inode_name, projectId, description, public_ds, searchable, dstype) VALUES (1060, 'tagged', 119, 'tags', 0, 1, 0);"
+start_epipe tags "hopsworks = true" "fs_mutations_tu = 500" "fs_mutations_tu = 5" "fs_mutations_tu = 2"
+sql hopsworks -e "INSERT INTO ops_log (op_id, op_on, op_type, project_id, dataset_id, inode_id) VALUES (1060, 0, 0, 119, 60, 60);"
+wait_for "select count(*) from hopsworks.ops_log" 0 "the Add of the tagged dataset consumed"
+sleep 2
+cp "$WORK/bulk.jsonl" "$WORK/bulk-walk.jsonl"
+python3 -I "$HERE/check.py" tags-walk "$WORK/bulk-walk.jsonl" || FAILED=1
+sql hops < "$HERE/tags-change.sql"
+wait_for "select count(*) from hops.hdfs_metadata_log" 0 "a tag added and another deleted outside Hopsworks consumed"
+sleep 1
+stop_epipe
+python3 -I "$HERE/check.py" tags-live "$WORK/bulk.jsonl" || FAILED=1
 
 echo "== Scenario inode_idx fallback: a cluster where inode_id_unique could not be built"
 sql hops -e "ALTER TABLE hdfs_inodes DROP INDEX inode_id_unique"

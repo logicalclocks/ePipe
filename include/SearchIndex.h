@@ -93,9 +93,9 @@ private:
   static constexpr const char* BLOCK_POOL = "hopsfs_block_pool";
   static constexpr const char* DOCUMENTS = "documents";
   // Raised when the documents gain or change a field, so that an index built before is rebuilt.
-  // 2: modification_time, extension, is_dir and name.sort. 3: top_dir.
-  static constexpr int DOCUMENTS_VERSION = 3;
-  // The fields of DOCUMENTS_VERSION 2 and 3, sent when ePipe creates the index: the projects index
+  // 2: modification_time, extension, is_dir and name.sort. 3: top_dir. 4: tags.
+  static constexpr int DOCUMENTS_VERSION = 4;
+  // The fields of DOCUMENTS_VERSION 2 to 4, sent when ePipe creates the index: the projects index
   // template of the olk chart has them too, but an upgrade can start ePipe before it is replaced.
   static constexpr const char* CREATE_BODY = R"({
     "settings": {"analysis": {"normalizer": {"epipe_lowercase": {"type": "custom", "filter": ["lowercase"]}}}},
@@ -104,7 +104,12 @@ private:
       "modification_time": {"type": "date", "format": "epoch_millis"},
       "extension": {"type": "keyword"},
       "is_dir": {"type": "boolean"},
-      "top_dir": {"type": "keyword"}
+      "top_dir": {"type": "keyword"},
+      "tags": {"type": "nested", "properties": {
+        "schema": {"type": "keyword"},
+        "schema_id": {"type": "integer"},
+        "value": {"type": "text", "fields": {"keyword": {"type": "keyword", "ignore_above": 256}}}
+      }}
     }}
   })";
 
