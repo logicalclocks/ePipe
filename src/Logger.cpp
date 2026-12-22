@@ -145,7 +145,9 @@ void Logger::error(const char* msg) {
 void Logger::fatal(const char* msg) {
   log(LogSeverityLevel::fatal, msg);
   logging::core::get()->flush();
-  exit(EXIT_FAILURE);
+  std::cout.flush();
+  // Not exit(): it would destroy what the other threads still use.
+  _exit(EXIT_FAILURE);
 }
 
 bool Logger::isTrace() {

@@ -20,8 +20,9 @@
 #include "FsMutationsDataReader.h"
 #include "HopsworksOpsLogTailer.h"
 
-FsMutationsDataReader::FsMutationsDataReader(MConn connection, const bool hopsworks, const int lru_cap, const std::string search_index)
-: NdbDataReader<FsMutationRow, MConn>(connection, hopsworks), mInodesTable(lru_cap), mDatasetTable(lru_cap), mProjectTable(lru_cap), mSearchIndex(search_index) {
+FsMutationsDataReader::FsMutationsDataReader(MConn connection, const bool hopsworks, const int lru_cap, const std::string search_index,
+    SubtreeWalker* walker)
+: NdbDataReader<FsMutationRow, MConn>(connection, hopsworks), mInodesTable(lru_cap), mDatasetTable(lru_cap), mProjectTable(lru_cap), mSearchIndex(search_index), mWalker(walker) {
   DatasetProjectSCache::getInstance(lru_cap, "DatasetProjectCache");
 }
 
@@ -42,11 +43,16 @@ bulk) {
       }
     }
   }
-  createJSON(data_batch, inodes, xattrs, indexed, bulk);
+  Fmq movedDirectories;
+  createJSON(data_batch, inodes, xattrs, indexed, bulk, movedDirectories);
+  // Last, as this function runs again when RonDB fails it.
+  for (FsMutationRow& row : movedDirectories) {
+    mWalker->directoryMoved(row.mInodeId, row.mDatasetINodeId, mFSLogTable.getLogRemovalHandler(row));
+  }
 }
 
 void FsMutationsDataReader::createJSON(Fmq* pending, INodeMap& inodes,
-    XAttrMap& xattrs, DatasetsIndexed& indexed, eBulk& bulk) {
+    XAttrMap& xattrs, DatasetsIndexed& indexed, eBulk& bulk, Fmq& movedDirectories) {
   for (Fmq::iterator it = pending->begin(); it != pending->end(); ++it) {
     FsMutationRow row = *it;
     if (mHopsworksEnabled && !indexed[row.mDatasetINodeId]) {
@@ -80,11 +86,14 @@ void FsMutationsDataReader::createJSON(Fmq* pending, INodeMap& inodes,
       if (mHopsworksEnabled) {
         datasetINodeId = row.mDatasetINodeId;
         projectId = DatasetProjectSCache::getInstance().getProjectId(row.mDatasetINodeId);
+        if (row.mOperation == FsRename && inode.mIsDir) {
+          mInodesTable.directoryMoved();
+        }
         inode.mTopDir = mInodesTable.topDir(mNdbConnection.hopsConnection, inode, datasetINodeId);
       }
-      // A file or folder moved in from a dataset ePipe does not follow arrives as an Add that already holds
-      // xattrs, of which no xattr event follows.
-      if (row.mOperation == FsAdd && inode.has_xattrs()) {
+      // A file or folder moved in from a dataset ePipe does not follow already holds xattrs, of which no xattr
+      // event follows.
+      if (row.mOperation != FsUpdate && inode.has_xattrs()) {
         XAttrVec current = mXAttrTable.getByInodeId(mNdbConnection.hopsConnection, row.mInodeId);
         for (XAttrRow& x : current) {
           if (!isTagXAttr(x.mNamespace, x.mName)) {
@@ -93,8 +102,12 @@ void FsMutationsDataReader::createJSON(Fmq* pending, INodeMap& inodes,
         }
         bulk.push(nullptr, row.mInodeId, row.mEventCreationTime, tagsUpdateJson(mSearchIndex, row.mInodeId, current));
       }
-      //FsAdd, FsUpdate, FsRename are handled the same way
-      bulk.push(mFSLogTable.getLogRemovalHandler(row), row.mInodeId, row.mEventCreationTime,
+      // HopsFS logs a rename within a dataset for the directory alone, while the top directory of all below it changes.
+      bool walk = mHopsworksEnabled && row.mOperation == FsRename && inode.mIsDir && inode.mId != datasetINodeId;
+      if (walk) {
+        movedDirectories.push_back(row);
+      }
+      bulk.push(walk ? nullptr : mFSLogTable.getLogRemovalHandler(row), row.mInodeId, row.mEventCreationTime,
                 inode.to_create_json(mSearchIndex, datasetINodeId, projectId));
       LOG_DEBUG("handling mutation row json " << row.getPKStr() << " - end");
     } else if (row.isXAttrOperation()) {

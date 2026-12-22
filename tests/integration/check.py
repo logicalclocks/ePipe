@@ -16,7 +16,8 @@ def operations(path):
             doc = None
             if action != "delete":
                 i += 1
-                doc = json.loads(lines[i])["doc"]
+                doc = json.loads(lines[i])
+                doc = doc.get("doc", doc)
             ops.append((action, meta["_id"], doc))
             i += 1
     return ops
@@ -100,6 +101,37 @@ def added(ops):
     ])
 
 
+def last_doc(ops, inode_id):
+    docs = [d for a, i, d in ops if a == "update" and i == inode_id and "name" in d]
+    return docs[-1] if docs else {}
+
+
+def moved(ops):
+    return all([
+        expect(last_doc(ops, 52).get("name") == "2027" and last_doc(ops, 52).get("top_dir") == "2027",
+               "a renamed directory indexed under its new name"),
+        expect(all(last_doc(ops, i).get("top_dir") == "2027" for i in (53, 56, 57)),
+               "all below a renamed directory indexed with its new name as their top directory"),
+        expect(last_doc(ops, 51).get("top_dir") == "", "a file beside it keeps its own"),
+        expect(any(i == 50 and d.get("description") == "holiday photos" for a, i, d in ops if d),
+               "a changed description indexed, not the one ePipe had cached"),
+    ])
+
+
+def faults(ops):
+    scripts = [d["script"] for a, i, d in ops if a == "update" and i == 2005 and "script" in d]
+    texts = [d["xattr"]["blob"] for a, i, d in ops if a == "update" and i == 2005 and "blob" in d.get("xattr", {})]
+    return all([
+        expect(sum(i == 2002 for a, i, d in ops) >= 4, "a request OpenSearch was too busy for sent until it took it"),
+        expect(actions(ops, 2003)[-1] == "update" and actions(ops, 2004)[-1] == "update",
+               "a request too large for OpenSearch sent in parts"),
+        expect(inode_doc(ops, 2006, name="after.csv"), "indexing goes on after a rejected document"),
+        expect(texts == ["\ufffdA"], "an xattr that is not UTF-8 sent as UTF-8: %s" % texts),
+        expect([s["params"] for s in scripts] == [{"name": 'a"b'}] and 'a"b' not in scripts[0]["source"],
+               "the name of a removed xattr passed to the script as a parameter"),
+    ])
+
+
 def last_tags(ops, inode_id):
     docs = [d for a, i, d in ops if a == "update" and i == inode_id and d and "tags" in d]
     return docs[-1]["tags"] if docs else None
@@ -159,5 +191,5 @@ def initial(ops):
 
 
 ops = operations(sys.argv[2])
-sys.exit(0 if {"fs": fs, "reindex": reindex, "upgrade": upgrade, "added": added, "tags-walk": tags_walk, "tags-live": tags_live, "fallback": fallback, "backlog": backlog, "lost": lost,
+sys.exit(0 if {"fs": fs, "reindex": reindex, "upgrade": upgrade, "added": added, "moved": moved, "faults": faults, "tags-walk": tags_walk, "tags-live": tags_live, "fallback": fallback, "backlog": backlog, "lost": lost,
                "restart": restart, "initial": initial}[sys.argv[1]](ops) else 1)

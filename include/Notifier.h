@@ -68,6 +68,7 @@ private:
   FsMutationsTableTailer* mFsMutationsTableTailer;
   FsMutationsDataReaders* mFsMutationsDataReaders;
   FsMutationsBatcher* mFsMutationsBatcher;
+  SubtreeWalker* mSubtreeWalker;
 
   HopsworksOpsLogTailer* mhopsworksOpsLogTailer;
 
@@ -88,6 +89,9 @@ private:
   Ndb * mTestConnection;
   boost::thread mConnectionChecker;
   void connectionCheck();
+  // Indexes a dataset and the files already in it; nothing when it is gone or has metadata off. Returns once
+  // OpenSearch has them.
+  void indexDataset(Int64 datasetInodeId);
 };
 
 #endif /* NOTIFIER_H */

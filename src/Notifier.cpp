@@ -58,6 +58,7 @@ void Notifier::start() {
 
   if (mMutationsTU.isEnabled()) {
     mFsMutationsDataReaders->start();
+    mSubtreeWalker->start();
     mFsMutationsBatcher->start();
     mFsMutationsTableTailer->start();
   }
@@ -130,9 +131,11 @@ void Notifier::matchIndexToDatabase() {
     Ndb* hopsworks = create_ndb_connection(mMetaDatabaseName);
     index.recreate();
     Reindexer reindexer(hops, hopsworks, mElasticClientConfig, mElasticSearchIndex, mElasticBatchsize,
-                        mElasticIssueTime, mLRUCap);
+                        mElasticIssueTime, mLRUCap, mElasticConcurrency);
+    ElasticSearchBase::sRebuilding = true;
     reindexer.run();
     index.setBuiltFrom(*fileSystem);
+    ElasticSearchBase::sRebuilding = false;
     delete hopsworks;
   }
   delete hops;
@@ -165,8 +168,10 @@ void Notifier::setup() {
       mutations_connections[i].hopsworksConnection = create_ndb_connection(mMetaDatabaseName);
     }
 
+    mSubtreeWalker = new SubtreeWalker(create_ndb_connection(mDatabaseName), mLRUCap,
+        [this](Fmq* rows) { mFsMutationsDataReaders->processBatch(rows); });
     mFsMutationsDataReaders = new FsMutationsDataReaders(mutations_connections, mMutationsTU.mNumReaders,
-            mHopsworksEnabled, mProjectsElasticSearch, mLRUCap, mElasticSearchIndex);
+            mHopsworksEnabled, mProjectsElasticSearch, mLRUCap, mElasticSearchIndex, mSubtreeWalker);
     mFsMutationsBatcher = new FsMutationsBatcher(mFsMutationsTableTailer, mFsMutationsDataReaders,
             mMutationsTU.mWaitTime, mMutationsTU.mBatchSize);
   }
@@ -180,13 +185,7 @@ void Notifier::setup() {
         mPollMaxTimeToWait, mBarrier, CatchUpConf{create_ndb_connection(mMetaDatabaseName), admission, mRecovery,
         static_cast<size_t>(capacity / 2), [this]() { return create_event_ndb_connection(mMetaDatabaseName); }},
         mProjectsElasticSearch, mLRUCap, mElasticSearchIndex,
-        [this](Int64 datasetInodeId, int projectId) {
-          Ndb* hops = create_ndb_connection(mDatabaseName);
-          Reindexer reindexer(hops, nullptr, mElasticClientConfig, mElasticSearchIndex, mElasticBatchsize,
-                              mElasticIssueTime, mLRUCap);
-          reindexer.runDataset(datasetInodeId, projectId);
-          delete hops;
-        });
+        [this](Int64 datasetInodeId) { indexDataset(datasetInodeId); });
   }
 
   if(mStats) {
@@ -200,6 +199,28 @@ void Notifier::setup() {
 
   mTestConnection = create_ndb_connection(mDatabaseName);
   mConnectionChecker = boost::thread(&Notifier::connectionCheck, this);
+}
+
+void Notifier::indexDataset(Int64 datasetInodeId) {
+  // Without the fs mutations nothing would keep the files' documents current.
+  if (!mMutationsTU.isEnabled()) {
+    return;
+  }
+  ptime start = getCurrentTime();
+  std::unique_ptr<Ndb> hops(create_ndb_connection(mDatabaseName));
+  INodeTable inodes(mLRUCap);
+  INodeRow dataset;
+  withNdbRetry("Reading dataset " + std::to_string(datasetInodeId), [&]() {
+    dataset = inodes.getByInodeId(hops.get(), datasetInodeId);
+  });
+  // Without metadata on, HopsFS logs none of the dataset's changes and its documents would go stale.
+  if (dataset.mId != datasetInodeId || !dataset.mMetaEnabled) {
+    return;
+  }
+  mSubtreeWalker->index(dataset, datasetInodeId);
+  int files = mSubtreeWalker->walk(hops.get(), inodes, datasetInodeId, datasetInodeId);
+  LOG_INFO("Dataset " << dataset.mName << " [" << datasetInodeId << "] indexed with the " << files
+           << " files/directories already in it in " << getTimeDiffInMilliseconds(start, getCurrentTime()) << " msec");
 }
 
 Ndb* Notifier::create_event_ndb_connection(const char* database) {

@@ -187,7 +187,14 @@ protected:
   }
 
   bool hasIndex(Ndb* connection, const std::string& index_name) {
-    return getDatabase(connection)->getIndex(index_name.c_str(), getName().c_str()) != nullptr;
+    const NdbDictionary::Dictionary* database = getDatabase(connection);
+    if (database->getIndex(index_name.c_str(), getName().c_str()) != nullptr) {
+      return true;
+    }
+    if (isRetryable(database->getNdbError())) {
+      ndbFail(database->getNdbError());
+    }
+    return false;
   }
 
   NdbIndexOperation* getNdbIndexOperation(NdbTransaction* transaction, const NdbDictionary::Index* index) {

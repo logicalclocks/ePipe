@@ -14,6 +14,7 @@ MGM_PORT=$PORT
 NDBD_PORT=$((PORT + 1))
 MYSQL_PORT=$((PORT + 2))
 STUB_PORT=$((PORT + 3))
+METRICS_PORT=$((PORT + 4))
 CS=127.0.0.1:$MGM_PORT
 # The HopsFS file system seed.sql writes, and another one.
 BP1=BP-1-127.0.0.1-1700000000000
@@ -60,7 +61,7 @@ write_ini() {
     printf '%s\n' "$@" | grep -q '^log_dir' || echo "log_dir = $WORK/logs/$name"
     printf '%s\n' "$@" | grep -q '^elastic_addr' || echo "elastic_addr = 127.0.0.1:$STUB_PORT"
     echo "ewait_time = 500"
-    echo "stats = false"
+    printf '%s\n' "$@" | grep -q '^stats' || echo "stats = false"
     printf '%s\n' "$@"
   } > "$WORK/$name.ini"
   mkdir -p "$WORK/logs/$name"
@@ -173,9 +174,11 @@ sql_retry() {
 }
 
 stop_epipe() {
+  local rc=0
   kill -0 "$EPIPE_PID" 2>/dev/null || { echo "FAIL ePipe died"; FAILED=1; }
   kill "$EPIPE_PID" 2>/dev/null || true
-  wait "$EPIPE_PID" 2>/dev/null || true
+  wait "$EPIPE_PID" 2>/dev/null || rc=$?
+  [ "$rc" = 0 ] || { echo "FAIL ePipe exited with $rc on SIGTERM"; FAILED=1; }
   EPIPE_PID=""
 }
 
@@ -248,6 +251,7 @@ sql < "$HERE/seed.sql"
 
 python3 -I "$HERE/bulk_stub.py" "$STUB_PORT" "$WORK/bulk.jsonl" "$WORK/index.jsonl" &
 STUB_PID=$!
+for _ in $(seq 1 60); do (exec 3<>"/dev/tcp/127.0.0.1/$STUB_PORT") 2>/dev/null && break; sleep 1; done
 
 echo "== Scenario fs: hdfs_metadata_log and ops_log"
 # As in a pod: OpenSearch by host name, the password from the environment, the log on stdout,
@@ -398,10 +402,22 @@ INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3
 VALUES (50, 57, 1, 56, 56, 'bird.png', 0, 56, 56, 'bird.png');"
 wait_for "select count(*) from hops.hdfs_metadata_log" 0 "the add of a file deep in photos consumed"
 sleep 1
+cp "$WORK/bulk.jsonl" "$WORK/bulk-added.jsonl"
+# HopsFS logs the rename of a directory within a dataset for the directory alone.
+sql hops -e "
+UPDATE hdfs_inodes SET name = '2027', logical_time = 2 WHERE id = 52;
+INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name)
+VALUES (50, 52, 2, 50, 50, '2027', 3, 50, 50, '2027');"
+wait_for "select count(*) from hops.hdfs_metadata_log" 0 "the rename of a directory consumed"
+sql hopsworks -e "
+UPDATE dataset SET description = 'holiday photos' WHERE id = 1050;
+INSERT INTO ops_log (op_id, op_on, op_type, project_id, dataset_id, inode_id) VALUES (1050, 0, 2, 119, 50, 50);"
+wait_for "select count(*) from hopsworks.ops_log" 0 "the change of a dataset consumed"
 stop_epipe
+python3 -I "$HERE/check.py" moved "$WORK/bulk.jsonl" || FAILED=1
 expect_log added "Dataset photos [50] indexed with the 3 files/directories already in it" \
   "the files already in a dataset with metadata on indexed when it is added"
-python3 -I "$HERE/check.py" added "$WORK/bulk.jsonl" || FAILED=1
+python3 -I "$HERE/check.py" added "$WORK/bulk-added.jsonl" || FAILED=1
 
 echo "== Scenario tags: a file's schematized tags, per schema and legacy, in the nested tags field"
 sql hops < "$HERE/tags.sql"
@@ -417,6 +433,37 @@ wait_for "select count(*) from hops.hdfs_metadata_log" 0 "a tag added and anothe
 sleep 1
 stop_epipe
 python3 -I "$HERE/check.py" tags-live "$WORK/bulk.jsonl" || FAILED=1
+
+echo "== Scenario faults: requests OpenSearch turns down"
+start_epipe faults "hopsworks = true" "fs_mutations_tu = 500" "fs_mutations_tu = 50" "fs_mutations_tu = 2" \
+  "elastic_concurrency = 1" "elastic_batch = 1000000" "stats = true" "metricsServer = 127.0.0.1:$METRICS_PORT"
+insert_log() {
+  echo "INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name) VALUES $1;"
+}
+sql hops -e "
+INSERT INTO hdfs_inodes (partition_id, parent_id, name, id, user_id, group_id, size, quota_enabled, is_dir, under_construction, logical_time, meta_enabled)
+VALUES (4, 4, 'reject.csv', 2001, 2, 2, 1, 0, 0, 0, 1, 0), (4, 4, 'busy.csv', 2002, 2, 2, 1, 0, 0, 0, 1, 0),
+       (4, 4, 'too-large-1.csv', 2003, 2, 2, 1, 0, 0, 0, 1, 0), (4, 4, 'too-large-2.csv', 2004, 2, 2, 1, 0, 0, 0, 1, 0),
+       (4, 4, 'xattrs.csv', 2005, 2, 2, 1, 0, 0, 0, 1, 0), (4, 4, 'after.csv', 2006, 2, 2, 1, 0, 0, 0, 1, 0);
+INSERT INTO hdfs_xattrs (inode_id, namespace, name, value, num_parts, \`index\`) VALUES (2005, 0, 'blob', X'FF41', 1, 0);
+$(insert_log "(4, 2001, 1, 4, 4, 'reject.csv', 0, 4, 4, 'reject.csv')")"
+wait_for "select count(*) from hops.hdfs_metadata_log" 0 "the log row of a rejected document consumed"
+sql hops -e "$(insert_log "(4, 2002, 1, 4, 4, 'busy.csv', 0, 4, 4, 'busy.csv')")"
+wait_for "select count(*) from hops.hdfs_metadata_log" 0 "a document OpenSearch was too busy for consumed"
+sql hops -e "$(insert_log "(4, 2003, 1, 4, 4, 'too-large-1.csv', 0, 4, 4, 'too-large-1.csv'), (4, 2004, 1, 4, 4, 'too-large-2.csv', 0, 4, 4, 'too-large-2.csv')")"
+wait_for "select count(*) from hops.hdfs_metadata_log" 0 "a request too large consumed"
+sql hops -e "$(insert_log "(4, 2005, 2, 1, 0, 'blob', 10, 4, 4, 'xattrs.csv'), (4, 2005, 3, 1, 0, 'a\"b', 13, 4, 4, 'xattrs.csv'), (4, 2006, 1, 4, 4, 'after.csv', 0, 4, 4, 'after.csv')")"
+wait_for "select count(*) from hops.hdfs_metadata_log" 0 "xattrs with unusual bytes and names consumed"
+sleep 1
+if python3 -I -c 'import sys, urllib.request; print(urllib.request.urlopen(sys.argv[1]).read().decode())' \
+    "http://127.0.0.1:$METRICS_PORT/metrics" | grep -qx "epipe_fs_rejected_documents_total 1"; then
+  echo "PASS the metrics count the rejected document"
+else
+  echo "FAIL the metrics do not count the rejected document"; FAILED=1
+fi
+stop_epipe
+expect_log faults "OpenSearch rejected document reject: 400 mapper_parsing_exception" "the rejected document logged"
+python3 -I "$HERE/check.py" faults "$WORK/bulk.jsonl" || FAILED=1
 
 echo "== Scenario inode_idx fallback: a cluster where inode_id_unique could not be built"
 sql hops -e "ALTER TABLE hdfs_inodes DROP INDEX inode_id_unique"

@@ -38,7 +38,9 @@ private:
 
   virtual void process(int lane, std::vector<eBulk>* bulks);
 
-  bool bulkRequest(int lane, eEvent& event);
+  // Sends the events from first up to last. A request OpenSearch refuses is halved until only the events it cannot
+  // take are left out.
+  void send(int lane, const std::vector<eEvent*>& events, size_t first, size_t last);
 };
 
 #endif /* PROJECTSELASTICSEARCH_H */

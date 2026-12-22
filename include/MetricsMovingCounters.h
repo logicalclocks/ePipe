@@ -126,7 +126,7 @@ struct MovingCountersBulkImpl : public MovingCounters, public MovingCountersBulk
 
   void bulkReceived(const eBulk& bulk) override{
     updateAccumlator("avg_batching_time_milliseconds", bulk.getBatchTimeMS());
-    updateAccumlator("avg_waiting_time_before_processing_milliseconds",bulk.getBatchTimeMS());
+    updateAccumlator("avg_waiting_time_before_processing_milliseconds",bulk.getWaitTimeMS());
     updateAccumlator("avg_ndb_processing_time_milliseconds",bulk.getProcessingTimeMS());
   }
 

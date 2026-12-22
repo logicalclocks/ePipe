@@ -48,7 +48,7 @@ struct eEvent{
   eEvent(const LogHandler* ptr, const Int64 key, const ptime arrivalTime, const
   std::string json, const EventType eventType, const AssetType assetType) 
   : mLogHandler(ptr), mKey(key), mArrivalTime(arrivalTime), mEventType(eventType), mAssetType(assetType){
-    mJSON = json.empty() ? json : json + "\n";
+    mJSON = json.empty() ? json : Utils::validUtf8(json) + "\n";
   }
 
   Int64 getKey() const {
@@ -207,10 +207,19 @@ private:
 
 };
 
-struct ParsingResponse{
-  bool mSuccess;
-  bool mRetryable;
-  std::string errorMsg;
+// What OpenSearch made of a bulk request.
+struct BulkResult{
+  enum Outcome {
+    // Every document is written, except the mRejected ones, which no retry would write.
+    DONE,
+    // Some documents may be written; the same request may succeed later.
+    RETRY,
+    // Nothing is written: the request itself is malformed or too large.
+    REFUSED
+  };
+  Outcome mOutcome;
+  std::string mError;
+  std::vector<std::string> mRejected;
 };
 
 /*
@@ -225,6 +234,7 @@ public:
                    int bulk_size, int lanes);
 
   void start();
+  // Waits while a lane the data goes to holds more than MAX_LANE_BYTES, so a fast producer cannot fill the memory.
   void addData(eBulk data);
   // Sends what was added, then stops the lanes.
   void shutdown();
@@ -233,25 +243,31 @@ public:
   virtual ~TimedRestBatcher();
 
 protected:
-  std::atomic<bool> mElasticConnetionFailed;
-  ptime mTimeElasticConnectionFailed;
   std::atomic<Uint32> mCurrentQueueSize;
 
-  ParsingResponse httpPostRequest(int lane, std::string requestUrl, std::string json);
+  // Retries until the outcome is DONE or REFUSED.
+  BulkResult httpPostRequest(int lane, const std::string& requestUrl, const std::string& json);
 
   // Called on the lane's own thread with the lane's next bulks.
   virtual void process(int lane, std::vector<eBulk>* data) = 0;
 
-  virtual ParsingResponse parseResponse(std::string response) = 0;
+  virtual BulkResult parseResponse(unsigned int code, const std::string& response) = 0;
 
   int getLanes() const {
     return static_cast<int>(mLanes.size());
   }
 
+  // Whether a lane's request is failing, and since when the one failing longest is.
   bool elasticFailing(ptime& since) {
     boost::lock_guard<boost::mutex> guard(mFailureLock);
-    since = mTimeElasticConnectionFailed;
-    return mElasticConnetionFailed;
+    bool failing = false;
+    for (const Lane* lane : mLanes) {
+      if (lane->mFailingSince && (!failing || *lane->mFailingSince < since)) {
+        since = *lane->mFailingSince;
+        failing = true;
+      }
+    }
+    return failing;
   }
 
 private:
@@ -259,12 +275,16 @@ private:
     boost::mutex mLock;
     boost::condition_variable mChanged;
     std::deque<std::pair<ptime, eBulk>> mPending;
-    Uint32 mBytes = 0;
+    Uint64 mBytes = 0;
+    // Guarded by mFailureLock.
+    boost::optional<ptime> mFailingSince;
     boost::thread mThread;
     HttpClient mHttpClient;
     explicit Lane(const HttpClientConfig& config) : mHttpClient(config) {
     }
   };
+
+  static constexpr Uint64 MAX_LANE_BYTES = 16 * 1024 * 1024;
 
   const int mTimeToWait;
   const Uint32 mBatchSize;
@@ -274,6 +294,5 @@ private:
 
   void enqueue(int lane, eBulk bulk);
   void runLane(int lane);
-  ParsingResponse handleHttpRequestWithRetry(int lane, std::string requestUrl, std::string json);
 };
 #endif //TIMEDRESTBATCHER_H

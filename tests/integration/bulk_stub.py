@@ -13,6 +13,7 @@ INDEX_OPS = sys.argv[3]
 # Index name to the _meta of its mapping.
 INDICES = {}
 LOCK = threading.Lock()
+BUSY = {"seen": 0}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -48,7 +49,28 @@ class Handler(BaseHTTPRequestHandler):
                     action = next(iter(json.loads(line).values()))
                     if isinstance(action, dict) and "_index" in action:
                         INDICES.setdefault(action["_index"], {})
-        self._reply({"took": 1, "errors": False, "items": []})
+        self._answer_bulk(body)
+
+    def _answer_bulk(self, body):
+        """Success, unless a document's name asks for one of the ways OpenSearch turns a request down."""
+        lines = [json.loads(l) for l in body.split("\n") if l.strip()]
+        actions = [l for l in lines if any(isinstance(v, dict) and "_index" in v for v in l.values())]
+        with LOCK:
+            BUSY["seen"] += "busy.csv" in body
+            busy = BUSY["seen"] if "busy.csv" in body else 0
+        if busy == 1:
+            return self._reply({"error": {"type": "circuit_breaking_exception", "reason": None}, "status": 429}, 429)
+        if busy == 2:
+            return self._reply({"took": 1, "errors": True, "items": [{"update": {
+                "_id": "busy", "status": 429, "error": {"type": "es_rejected_execution_exception", "reason": "full"}}}]})
+        if busy == 3:
+            return self._reply({"message": "OpenSearch Security not initialized."}, 503)
+        if "too-large" in body and len(actions) > 1:
+            return self._reply({"error": "Request Entity Too Large"}, 413)
+        rejected = [l for l in lines if l.get("doc", {}).get("name") == "reject.csv"]
+        self._reply({"took": 1, "errors": bool(rejected), "items": [{"update": {
+            "_id": "reject", "status": 400, "error": {"type": "mapper_parsing_exception", "reason": "no"}}}
+            for _ in rejected]})
 
     def do_GET(self):
         parts = self._parts()

@@ -21,10 +21,20 @@
 #include <boost/algorithm/string/case_conv.hpp>
 #include <boost/program_options.hpp>
 #include "Version.h"
+#include <csignal>
+#include <unistd.h>
 
 namespace po = boost::program_options;
 
+// Nothing is lost by stopping at once: a log row is deleted only after its document is written. Without a handler
+// the kernel ignores SIGTERM for the first process of a container.
+static void stop(int) {
+  _exit(EXIT_SUCCESS);
+}
+
 int main(int argc, char** argv) {
+  std::signal(SIGTERM, stop);
+  std::signal(SIGINT, stop);
   
   try {
     std::string connection_string;
@@ -228,5 +238,6 @@ int main(int argc, char** argv) {
     return EXIT_SUCCESS;
   }catch(const po::error &ex){
     LOG_ERROR(ex.what());
+    return EXIT_FAILURE;
   }
 }

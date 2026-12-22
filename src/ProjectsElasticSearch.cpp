@@ -34,12 +34,16 @@ ProjectsElasticSearch::ProjectsElasticSearch(const HttpClientConfig elastic_clie
 void ProjectsElasticSearch::process(int lane, std::vector<eBulk>* bulks) {
   const MConn& conn = mConns[lane];
   std::vector<const LogHandler*> logRHandlers;
-  std::string batch;
+  std::vector<eEvent*> events;
   int fslogs=0, hopsworkslogs=0;
-  for (auto it = bulks->begin(); it != bulks->end();++it) {
-    eBulk& bulk = *it;
+  for (eBulk& bulk : *bulks) {
     LOG_DEBUG(bulk.toString());
-    batch += bulk.batchJSON();
+    for (eEvent& event : bulk.mEvents) {
+      // An event that only removes its log row has nothing to send.
+      if (!event.getJSON().empty()) {
+        events.push_back(&event);
+      }
+    }
     logRHandlers.insert(logRHandlers.end(), bulk.mLogHandlers.begin(),
         bulk.mLogHandlers.end());
     fslogs += bulk.getCount(LogType::FSLOG);
@@ -51,39 +55,22 @@ void ProjectsElasticSearch::process(int lane, std::vector<eBulk>* bulks) {
   }
 
   ptime start_time = Utils::getCurrentTime();
-  // A request of events that only remove their log rows has nothing to send.
-  if (batch.empty() || httpPostRequest(lane, mElasticBulkAddr, batch).mSuccess) {
-    if (fslogs > 0) {
-      withNdbRetry("Deleting hdfs_metadata_log rows", [&]() {
-        FsMutationsLogTable().removeLogs(conn.hopsConnection, logRHandlers);
-      });
-    }
-
-    if(hopsworkslogs > 0){
-      withNdbRetry("Deleting ops_log rows", [&]() {
-        HopsworksOpsLogTable().removeLogs(conn.hopsworksConnection, logRHandlers);
-      });
-    }
-
-    if (mStats) {
-      boost::lock_guard<boost::mutex> guard(mCountersLock);
-      mCounters->bulksProcessed(start_time, bulks);
-    }
-  }else{
-    for (auto it = bulks->begin(); it != bulks->end();++it) {
-      eBulk& bulk = *it;
-      for(eEvent event : bulk.mEvents){
-        if(!bulkRequest(lane, event)){
-          const LogHandler* handler = event.getLogHandler();
-          LOG_FATAL("Failure while processing log : " << (handler == nullptr ? "N/A" : handler->getDescription())
-          << std::endl << event.getJSON());
-        }
-      }
-      if (mStats) {
-        boost::lock_guard<boost::mutex> guard(mCountersLock);
-        mCounters->bulkProcessed(start_time, bulk);
-      }
-    }
+  if (!events.empty()) {
+    send(lane, events, 0, events.size());
+  }
+  if (fslogs > 0) {
+    withNdbRetry("Deleting hdfs_metadata_log rows", [&]() {
+      FsMutationsLogTable().removeLogs(conn.hopsConnection, logRHandlers);
+    });
+  }
+  if (hopsworkslogs > 0) {
+    withNdbRetry("Deleting ops_log rows", [&]() {
+      HopsworksOpsLogTable().removeLogs(conn.hopsworksConnection, logRHandlers);
+    });
+  }
+  if (mStats) {
+    boost::lock_guard<boost::mutex> guard(mCountersLock);
+    mCounters->bulksProcessed(start_time, bulks);
   }
 
   // The reader or tailer that built a bulk allocates one handler per log row; this is their last use.
@@ -91,6 +78,7 @@ void ProjectsElasticSearch::process(int lane, std::vector<eBulk>* bulks) {
     for (const LogHandler* handler : bulk.mLogHandlers) {
       if (handler != nullptr) {
         Admission::released(handler);
+        handler->done();
         delete handler;
       }
     }
@@ -98,23 +86,27 @@ void ProjectsElasticSearch::process(int lane, std::vector<eBulk>* bulks) {
 }
 
 
-bool ProjectsElasticSearch::bulkRequest(int lane, eEvent& event) {
-  if (event.getJSON().empty() || httpPostRequest(lane, mElasticBulkAddr, event.getJSON()).mSuccess){
-    const LogHandler* handler = event.getLogHandler();
-    if(handler == nullptr){
-      return true;
-    }
-    const MConn& conn = mConns[lane];
-    withNdbRetry("Deleting a log row", [&]() {
-      if(handler->getType() == LogType::FSLOG){
-        handler->removeLog(conn.hopsConnection);
-      }else if(handler->getType() == LogType::HOPSWORKSLOG){
-        handler->removeLog(conn.hopsworksConnection);
-      }
-    });
-    return true;
+void ProjectsElasticSearch::send(int lane, const std::vector<eEvent*>& events, size_t first, size_t last) {
+  std::string batch;
+  for (size_t i = first; i < last; i++) {
+    batch += events[i]->getJSON();
   }
-  return false;
+  batch += "\n";
+  BulkResult result = httpPostRequest(lane, mElasticBulkAddr, batch);
+  if (result.mOutcome == BulkResult::DONE) {
+    for (const std::string& rejected : result.mRejected) {
+      mRejectedDocuments++;
+      LOG_ERROR("OpenSearch rejected " << rejected);
+    }
+  } else if (last - first == 1) {
+    mRejectedDocuments++;
+    LOG_ERROR("OpenSearch refused document " << events[first]->getKey() << ": " << result.mError);
+  } else {
+    LOG_WARN("OpenSearch refused a request of " << (last - first) << " events, sending it in halves: " << result.mError);
+    size_t middle = first + (last - first) / 2;
+    send(lane, events, first, middle);
+    send(lane, events, middle, last);
+  }
 }
 
 ProjectsElasticSearch::~ProjectsElasticSearch() {

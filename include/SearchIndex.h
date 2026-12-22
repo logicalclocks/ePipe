@@ -30,8 +30,8 @@
 /*
  * The search index as a whole. The _meta of its mapping records the HopsFS file system it was
  * built from and the version of the documents in it. Every call waits for OpenSearch while it is
- * unreachable, and exits on an answer other than the ones it expects, such as a permission ePipe's
- * user lacks.
+ * unreachable or does not let ePipe's user in, as before it has loaded that account, and exits on
+ * any other answer than the ones it expects.
  */
 class SearchIndex {
 public:
@@ -95,11 +95,24 @@ private:
   // Raised when the documents gain or change a field, so that an index built before is rebuilt.
   // 2: modification_time, extension, is_dir and name.sort. 3: top_dir. 4: tags.
   static constexpr int DOCUMENTS_VERSION = 4;
-  // The fields of DOCUMENTS_VERSION 2 to 4, sent when ePipe creates the index: the projects index
-  // template of the olk chart has them too, but an upgrade can start ePipe before it is replaced.
+  // Sent when ePipe creates the index. The projects index template of the olk chart says the same, but ePipe can
+  // start before an install creates it or an upgrade replaces it.
   static constexpr const char* CREATE_BODY = R"({
     "settings": {"analysis": {"normalizer": {"epipe_lowercase": {"type": "custom", "filter": ["lowercase"]}}}},
-    "mappings": {"properties": {
+    "mappings": {"dynamic": "strict", "properties": {
+      "doc_type": {"type": "keyword"},
+      "project_id": {"type": "integer"},
+      "dataset_id": {"type": "long"},
+      "public_ds": {"type": "boolean"},
+      "description": {"type": "text"},
+      "parent_id": {"type": "long"},
+      "partition_id": {"type": "long"},
+      "user": {"type": "keyword"},
+      "group": {"type": "keyword"},
+      "operation": {"type": "short"},
+      "size": {"type": "long"},
+      "timestamp": {"type": "long"},
+      "xattr": {"type": "nested", "dynamic": true},
       "name": {"type": "text", "fields": {"sort": {"type": "keyword", "normalizer": "epipe_lowercase", "ignore_above": 1024}}},
       "modification_time": {"type": "date", "format": "epoch_millis"},
       "extension": {"type": "keyword"},
@@ -151,7 +164,8 @@ private:
       if (response.mSuccess && std::find(expected.begin(), expected.end(), response.mCode) != expected.end()) {
         return response;
       }
-      if (response.mSuccess && response.mCode < 500 && response.mCode != 429) {
+      if (response.mSuccess && response.mCode < 500 && response.mCode != 429 && response.mCode != 401
+          && response.mCode != 403) {
         LOG_FATAL("OpenSearch answered " << verb << " " << target << " with " << response.mCode << ": "
                   << response.mResponse);
       }

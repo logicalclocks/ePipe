@@ -52,6 +52,8 @@ private:
   ConcurrentQueue<std::vector<Data>*>* mBatchedQueue;
   ConcurrentPriorityQueue<eBulk, BulkIndexComparator >* mWaitingOutQueue;
   
+  // Held while bulks are released, so that no reader finds the next bulk before mLastSent says it is next.
+  boost::mutex mReleaseLock;
   AtomicLong mLastSent;
   AtomicLong mCurrIndex;
   drvec_size_type mRoundRobinDrIndex;
@@ -109,6 +111,7 @@ void NdbDataReaders<Data, Conn>::processBatch(std::vector<Data>* data_batch) {
 
 template<typename Data, typename Conn>
 void NdbDataReaders<Data, Conn>::writeOutput(eBulk out) {
+  boost::lock_guard<boost::mutex> guard(mReleaseLock);
   mWaitingOutQueue->push(out);
   processWaiting();
 }

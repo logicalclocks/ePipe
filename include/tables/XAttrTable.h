@@ -197,30 +197,29 @@ private:
     return getXAttrDoc(false);
   }
 
+  // The name is a parameter: users choose it, and OpenSearch compiles each new script source.
   static std::string removeXAttrScript(std::string xattrname){
-
     rapidjson::StringBuffer sbOp;
     rapidjson::Writer<rapidjson::StringBuffer> opWriter(sbOp);
 
     opWriter.StartObject();
-
     opWriter.String("script");
-
-    std::stringstream rmout;
-    rmout << "if(ctx._source.containsKey(\"" << XATTR_FIELD_NAME << "\")){ ";
-    rmout << "if(ctx._source." << XATTR_FIELD_NAME << ".containsKey(\"" << xattrname << "\")){ ";
-    rmout << "ctx._source." << XATTR_FIELD_NAME << ".remove(\"" << xattrname<<  "\");";
-    rmout << "} else{ ctx.op=\"noop\";}";
-    rmout << "} else{ ctx.op=\"noop\";}";
-    opWriter.String(rmout.str().c_str());
-
+    opWriter.StartObject();
+    opWriter.String("source");
+    opWriter.String("if (ctx._source." XATTR_FIELD_NAME " != null && ctx._source." XATTR_FIELD_NAME
+                    ".containsKey(params.name)) { ctx._source." XATTR_FIELD_NAME ".remove(params.name); }"
+                    " else { ctx.op = \"noop\"; }");
+    opWriter.String("params");
+    opWriter.StartObject();
+    opWriter.String("name");
+    opWriter.String(xattrname.c_str());
+    opWriter.EndObject();
+    opWriter.EndObject();
     opWriter.String("upsert");
     opWriter.StartObject();
     opWriter.EndObject();
-
     opWriter.EndObject();
     return std::string(sbOp.GetString());
-
   }
 
   static std::string removeAllXAttrsScript(){
@@ -455,7 +454,12 @@ public:
     int retry = 0;
     while(!xAttrKeys.first.empty()) {
       if(retry > 5) {
-        LOG_ERROR("xattr are changing to fast - epipe cannot get a consistent read");
+        // Indexed as absent. One that is still being written has an event to come, which reads it again.
+        LOG_ERROR("Cannot read " << xAttrKeys.second.size() << " parts of xattrs whose rows do not match their number of parts");
+        break;
+      }
+      if (retry > 0) {
+        boost::this_thread::sleep(boost::posix_time::milliseconds(100));
       }
       XAttrPartVec xattrsParts = doRead(connection, xAttrKeys.first);
       xAttrKeys = combineBatch(xattrsParts, xattrs, batchedMutations, xAttrKeys);

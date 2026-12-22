@@ -20,7 +20,7 @@
 #include "HopsworksOpsLogTailer.h"
 
 HopsworksOpsLogTailer::HopsworksOpsLogTailer(Ndb *ndb, const int poll_maxTimeToWait, const Barrier barrier, CatchUpConf catchUp, ProjectsElasticSearch *elastic, const int lru_cap, const std::string search_index,
-    std::function<void(Int64, int)> indexDatasetFiles)
+    std::function<void(Int64)> indexDatasetFiles)
     : TableTailer(ndb, new HopsworksOpsLogTable(), poll_maxTimeToWait, barrier, catchUp),
       mElasticSearch(elastic), mProjectTable(lru_cap), mDatasetTable(lru_cap), mSearchIndex(search_index),
       mIndexDatasetFiles(indexDatasetFiles){
@@ -58,12 +58,12 @@ void HopsworksOpsLogTailer::handleDataset(ptime arrivalTime, eBulk &bulk, Hopswo
     eventType = eEvent::EventType::DeleteEvent;
     DatasetProjectSCache::getInstance().removeDatasetByInodeId(logEvent.mInodeId);
   } else {
-    DatasetRow dataset = DatasetProjectSCache::getInstance().loadDatasetFromId(logEvent.mOpId, mNdbConnection, mDatasetTable);
+    DatasetRow dataset = DatasetProjectSCache::getInstance().refreshDataset(logEvent.mOpId, mNdbConnection, mDatasetTable);
     ProjectRow project = DatasetProjectSCache::getInstance().loadProjectFromId(dataset.mProjectId, mNdbConnection, mProjectTable);
     if (dataset.isIndexed(project.mProjectName)) {
       // Before the log row goes with this bulk, so a crash during the walk reads the Add again.
       if (logEvent.mOpType == HopsworksAdd) {
-        mIndexDatasetFiles(logEvent.mDatasetINodeId, dataset.mProjectId);
+        mIndexDatasetFiles(logEvent.mDatasetINodeId);
       }
       json = dataset.to_upsert_json(mSearchIndex, logEvent.mDatasetINodeId);
       eventType = logEvent.mOpType == HopsworksAdd ? eEvent::EventType::AddEvent : eEvent::EventType::UpdateEvent;
@@ -86,7 +86,7 @@ void HopsworksOpsLogTailer::handleProject(ptime arrivalTime, eBulk &bulk, Hopswo
     eventType = eEvent::EventType::DeleteEvent;
     DatasetProjectSCache::getInstance().removeProjectByInodeId(logEvent.mInodeId);
   } else {
-    ProjectRow project = DatasetProjectSCache::getInstance().loadProjectFromId(logEvent.mOpId, mNdbConnection, mProjectTable);
+    ProjectRow project = DatasetProjectSCache::getInstance().refreshProject(logEvent.mOpId, mNdbConnection, mProjectTable);
     if (project.mId == logEvent.mOpId) {
       json = project.to_upsert_json(mSearchIndex, logEvent.mInodeId);
       eventType = logEvent.mOpType == HopsworksAdd ? eEvent::EventType::AddEvent : eEvent::EventType::UpdateEvent;

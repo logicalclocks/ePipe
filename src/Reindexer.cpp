@@ -50,17 +50,25 @@ struct DatasetInfo{
   }
 };
 
+// What fn reads, once RonDB answers.
+template<typename Fn>
+static auto read(const std::string& what, Fn fn) -> decltype(fn()) {
+  decltype(fn()) result;
+  withNdbRetry(what, [&]() { result = fn(); });
+  return result;
+}
+
 typedef std::vector<DatasetInodes> DatasetInodesVec;
 
 typedef boost::unordered_map<Int64, DatasetInfo> DatasetInfoMap;
 
 Reindexer::Reindexer(Ndb* hops_connection, Ndb* hopsworks_connection,
         const HttpClientConfig elastic_client_config, const std::string search_index, int
-        elastic_batch_size, int elastic_issue_time, int lru_cap)
+        elastic_batch_size, int elastic_issue_time, int lru_cap, int lanes)
 : mHopsConnection(hops_connection), mHopsworksConnection(hopsworks_connection),
   mSearchIndex(search_index), mLRUCap(lru_cap) {
   mElasticSearch = new ProjectsElasticSearch(elastic_client_config, elastic_issue_time,
-          elastic_batch_size, false, std::vector<MConn>{MConn()});
+          elastic_batch_size, false, std::vector<MConn>(lanes));
 }
 
 void Reindexer::run() {
@@ -79,13 +87,22 @@ void Reindexer::run() {
   int totalDatasets = 0;
   DatasetInfoMap dsInfoMap;
 
-  projectsTable.getAll(metaConn);
-  INodeRow projectsInode = inodesTable.getProjectsInode(conn);
-  while (projectsTable.next()) {
-    ProjectRow project = projectsTable.currRow();
+  ULSet inodesWithXAttrs;
+  ProjectVec allProjects = read("Reading the projects", [&]() {
+    ProjectVec rows;
+    projectsTable.getAll(metaConn);
+    while (projectsTable.next()) {
+      rows.push_back(projectsTable.currRow());
+    }
+    return rows;
+  });
+  INodeRow projectsInode = read("Reading /Projects", [&]() { return inodesTable.getProjectsInode(conn); });
+  for (ProjectRow& project : allProjects) {
     projects++;
     //assumption is project dirs have parentId = partitionId
-    INodeRow projectInode = inodesTable.get(conn, projectsInode.mId, project.mProjectName, projectsInode.mId);
+    INodeRow projectInode = read("Reading a project", [&]() {
+      return inodesTable.get(conn, projectsInode.mId, project.mProjectName, projectsInode.mId);
+    });
     if (project.mProjectName != projectInode.mName || projectsInode.mId != projectInode.mParentId) {
       LOG_WARN("Project [" << project.mId << ", " << project.mProjectName
               << "] doesn't have an inode ");
@@ -96,7 +113,9 @@ void Reindexer::run() {
     projectBulk.push(projectInode.mId, Utils::getCurrentTime(), project.to_upsert_json(mSearchIndex, projectInode.mId));
     mElasticSearch->addData(projectBulk);
 
-    DatasetVec projectDatasets = datasetsTable.getByProjectId(metaConn, project.mId);
+    DatasetVec projectDatasets = read("Reading a project's datasets", [&]() {
+      return datasetsTable.getByProjectId(metaConn, project.mId);
+    });
     for (DatasetVec::iterator datasetIt = projectDatasets.begin(); datasetIt != projectDatasets.end(); ++datasetIt) {
       DatasetRow dataset = *datasetIt;
       if (!dataset.isIndexed(project.mProjectName)) {
@@ -105,7 +124,10 @@ void Reindexer::run() {
       }
 
       //assumption is dataset dirs have parentId = partitionId
-      INodeRow datasetInode = inodesTable.get(conn, projectInode.mId, dataset.mDatasetName, projectInode.mId);
+      INodeRow datasetInode = read("Reading a dataset", [&]() {
+        INodeRow row = inodesTable.get(conn, projectInode.mId, dataset.mDatasetName, projectInode.mId);
+        return row.mName == dataset.mDatasetName ? inodesTable.withOwner(conn, row) : row;
+      });
       // Live indexing follows hdfs_metadata_log, which HopsFS writes only for meta-enabled datasets.
       if (datasetInode.mName != dataset.mDatasetName || !datasetInode.mMetaEnabled) {
         LOG_INFO("Skip Dataset " << dataset.mDatasetName << ": no directory with metadata enabled");
@@ -115,9 +137,12 @@ void Reindexer::run() {
       eBulk bulk;
       bulk.push(datasetInode.mId, Utils::getCurrentTime(), dataset.to_upsert_json(mSearchIndex, datasetInode.mId));
       // The same document, with what the directory holds: its name, owner and modification time.
-      bulk.push(datasetInode.mId, Utils::getCurrentTime(), inodesTable.withOwner(conn, datasetInode)
-          .to_create_json(mSearchIndex, datasetInode.mId, dataset.mProjectId));
+      bulk.push(datasetInode.mId, Utils::getCurrentTime(), datasetInode.to_create_json(
+          mSearchIndex, datasetInode.mId, dataset.mProjectId));
       mElasticSearch->addData(bulk);
+      if (datasetInode.has_xattrs()) {
+        inodesWithXAttrs.insert(datasetInode.mId);
+      }
 
       dsInfoMap[datasetInode.mId] = DatasetInfo(dataset.mProjectId, dataset.mDatasetName);
       totalDatasets++;
@@ -132,7 +157,6 @@ void Reindexer::run() {
 
   DatasetInodesVec datasetStats;
 
-  ULSet inodesWithXAttrs;
   ULSet datasetInodeIds;
 
   for (DatasetInfoMap::iterator mapIt = dsInfoMap.begin(); mapIt != dsInfoMap.end(); ++mapIt) {
@@ -168,31 +192,6 @@ void Reindexer::run() {
   LOG_INFO("Reindexing done in " << Utils::getTimeDiffInMilliseconds(start, Utils::getCurrentTime()) << " msec");
 }
 
-void Reindexer::runDataset(Int64 datasetInodeId, int projectId) {
-  INodeTable inodesTable(mLRUCap);
-  INodeRow datasetInode = inodesTable.getByInodeId(mHopsConnection, datasetInodeId);
-  // Without metadata on, HopsFS logs none of the dataset's changes and its documents would go stale.
-  if (datasetInode.mId != datasetInodeId || !datasetInode.mMetaEnabled) {
-    return;
-  }
-  ptime start = Utils::getCurrentTime();
-  mElasticSearch->start();
-  eBulk bulk;
-  bulk.push(datasetInode.mId, Utils::getCurrentTime(),
-      datasetInode.to_create_json(mSearchIndex, datasetInodeId, projectId));
-  mElasticSearch->addData(bulk);
-  ULSet inodesWithXAttrs;
-  int files = copyFiles(inodesTable, datasetInodeId, projectId, inodesWithXAttrs);
-  ULSet datasetInodeIds;
-  datasetInodeIds.insert(datasetInodeId);
-  copyXAttrs(inodesWithXAttrs, datasetInodeIds);
-  mElasticSearch->shutdown();
-  mElasticSearch->waitToFinish();
-  LOG_INFO("Dataset " << datasetInode.mName << " [" << datasetInodeId << "] indexed with the " << files
-           << " files/directories already in it in " << Utils::getTimeDiffInMilliseconds(start, Utils::getCurrentTime())
-           << " msec");
-}
-
 int Reindexer::copyFiles(INodeTable& inodesTable, Int64 datasetInodeId, int projectId, ULSet& inodesWithXAttrs) {
   // Each directory with the directory right below the dataset that holds it.
   std::queue<std::pair<Int64, std::string>> dirs;
@@ -204,7 +203,9 @@ int Reindexer::copyFiles(INodeTable& inodesTable, Int64 datasetInodeId, int proj
     dirs.pop();
     LOG_DEBUG("Copy Dir " << dirInodeId << " : remaining " << dirs.size() << " dirs");
     //The partition id is the parent id for all files and directories under project subtree
-    INodeVec inodes = inodesTable.getByParentId(mHopsConnection, dirInodeId, dirInodeId);
+    INodeVec inodes = read("Reading a directory", [&]() {
+      return inodesTable.getByParentId(mHopsConnection, dirInodeId, dirInodeId);
+    });
     eBulk bulk;
     for (INodeVec::iterator it = inodes.begin(); it != inodes.end(); ++it) {
       INodeRow inode = *it;
@@ -217,6 +218,11 @@ int Reindexer::copyFiles(INodeTable& inodesTable, Int64 datasetInodeId, int proj
       }
       bulk.push(inode.mId, Utils::getCurrentTime(), inode.to_create_json(mSearchIndex, datasetInodeId, projectId));
       copied++;
+      // A request takes whole bulks, and OpenSearch limits the size of a request.
+      if (bulk.mEvents.size() >= 1000) {
+        mElasticSearch->addData(bulk);
+        bulk = eBulk();
+      }
     }
     mElasticSearch->addData(bulk);
   }
@@ -231,7 +237,9 @@ void Reindexer::copyXAttrs(const ULSet& inodesWithXAttrs, const ULSet& datasetIn
   for (ULSet::const_iterator it = inodesWithXAttrs.begin(); it != inodesWithXAttrs.end(); ++it) {
     Int64 inodeId = *it;
     eBulk bulk;
-    XAttrVec xattrs = xAttrTable.getByInodeId(mHopsConnection, inodeId);
+    XAttrVec xattrs = read("Reading a file's xattrs", [&]() {
+      return xAttrTable.getByInodeId(mHopsConnection, inodeId);
+    });
     bool tagged = false;
     for (XAttrVec::iterator xit = xattrs.begin(); xit != xattrs.end(); ++xit) {
       XAttrRow xAttrRow = *xit;

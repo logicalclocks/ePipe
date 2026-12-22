@@ -62,6 +62,33 @@ inline static const char *FsOpTypeToStr(FsOpType optype) {
   }
 }
 
+// The files a walk has in the pipeline.
+class WalkProgress {
+public:
+  void sent(size_t files) {
+    boost::lock_guard<boost::mutex> guard(mLock);
+    mOpen += files;
+  }
+
+  void done() {
+    boost::lock_guard<boost::mutex> guard(mLock);
+    mOpen--;
+    mChanged.notify_all();
+  }
+
+  void waitUntilAtMost(size_t files) {
+    boost::unique_lock<boost::mutex> lock(mLock);
+    while (mOpen > files) {
+      mChanged.wait(lock);
+    }
+  }
+
+private:
+  boost::mutex mLock;
+  boost::condition_variable mChanged;
+  size_t mOpen = 0;
+};
+
 struct FsMutationPK {
   Int64 mDatasetINodeId;
   Int64 mInodeId;
@@ -88,6 +115,8 @@ struct FsMutationRow {
   std::string mInodeName;
 
   ptime mEventCreationTime;
+  // Set on a row that a walk made up for a file it found.
+  boost::shared_ptr<WalkProgress> mWalk;
 
   FsMutationPK getPK() {
     return FsMutationPK(mDatasetINodeId, mInodeId, mLogicalTime);
@@ -235,6 +264,27 @@ public:
     }
   };
 
+  struct WalkHandler : public LogHandler{
+    boost::shared_ptr<WalkProgress> mWalk;
+    std::string mKey;
+
+    WalkHandler(FsMutationRow& row) : mWalk(row.mWalk), mKey(row.getPKStr()) {}
+    void removeLog(Ndb* connection) const override {
+    }
+    LogType getType() const override {
+      return LogType::WALK;
+    }
+    std::string getDescription() const override {
+      return "Walk (" + mKey + ")";
+    }
+    std::string getPKStr() const override {
+      return mKey;
+    }
+    void done() const override {
+      mWalk->done();
+    }
+  };
+
   FsMutationsLogTable() : DBWatchTable("hdfs_metadata_log") {
     addColumn("dataset_id");
     addColumn("inode_id");
@@ -297,6 +347,9 @@ public:
   }
 
   LogHandler* getLogRemovalHandler(FsMutationRow row) override {
+    if (row.mWalk) {
+      return new WalkHandler(row);
+    }
     return new FSLogHandler(row.getPK());
   }
 

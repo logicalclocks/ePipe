@@ -28,7 +28,9 @@ typedef typename TEventVec::size_type evtvec_size_type;
 
 enum LogType{
   FSLOG,
-  HOPSWORKSLOG
+  HOPSWORKSLOG,
+  // A file a walk of its directory found: no log row stands behind it.
+  WALK
 };
 
 struct LogHandler{
@@ -38,6 +40,9 @@ struct LogHandler{
   virtual std::string getDescription() const = 0;
   // The row's key as its table's getPKStr gives it.
   virtual std::string getPKStr() const = 0;
+  // Called once OpenSearch has the event and its log row is gone.
+  virtual void done() const {
+  }
 };
 
 template<typename TableRow>

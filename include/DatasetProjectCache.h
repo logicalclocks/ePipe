@@ -20,6 +20,7 @@
 #ifndef DATASETPROJECTCACHE_H
 #define DATASETPROJECTCACHE_H
 #include "Cache.h"
+#include <boost/thread/recursive_mutex.hpp>
 #include "Utils.h"
 #include "tables/DBTableBase.h"
 #include "tables/INodeTable.h"
@@ -39,7 +40,7 @@ public:
   // dataset directly under /Projects/<project> that DatasetRow::isIndexed accepts.
   bool loadDatasetFromInode(Int64 datasetInodeId, Ndb* hopsConnection, INodeTable& inodesTable, Ndb* hopsworksConnection,
                             ProjectTable& projectTable, DatasetTable& datasetTable, INodeRow projectsInode) {
-
+    Guard guard(mLock);
     LOG_DEBUG("handling mutation - cache load - dataset inode");
     INodeRow datasetInode = loadDatasetInode(datasetInodeId, hopsConnection, inodesTable);
     if(datasetInode.mId != datasetInodeId) {
@@ -68,18 +69,27 @@ public:
     return dataset.isIndexed(project.mProjectName);
   }
 
-  DatasetRow loadDatasetFromId(int datasetId, Ndb* hopsworksConnection, DatasetTable& datasetTable) {
-    boost::optional<DatasetRow> opt = mDatasets.get(datasetId);
-    if(opt) {
-      return opt.get();
-    } else {
-      DatasetRow dataset = datasetTable.get(hopsworksConnection, datasetId);
+  // Reads the dataset again, as after a change of it.
+  DatasetRow refreshDataset(int datasetId, Ndb* hopsworksConnection, DatasetTable& datasetTable) {
+    Guard guard(mLock);
+    DatasetRow dataset = datasetTable.get(hopsworksConnection, datasetId);
+    if (dataset.mId == datasetId) {
       mDatasets.put(datasetId, dataset);
-      return dataset;
+    } else {
+      mDatasets.remove(datasetId);
     }
+    return dataset;
+  }
+
+  // Reads the project again, as after a change of it.
+  ProjectRow refreshProject(int projectId, Ndb* hopsworksConnection, ProjectTable& projectTable) {
+    Guard guard(mLock);
+    mProjects.remove(projectId);
+    return loadProjectFromId(projectId, hopsworksConnection, projectTable);
   }
 
   ProjectRow loadProjectFromId(int projectId, Ndb* hopsworksConnection, ProjectTable& projectTable) {
+    Guard guard(mLock);
     boost::optional<ProjectRow> opt = mProjects.get(projectId);
     if(opt) {
       return opt.get();
@@ -94,6 +104,7 @@ public:
   }
 
   std::string getProjectName(Int64 datasetInodeId) {
+    Guard guard(mLock);
     boost::optional<Int64> projectInodeIdOpt = mDatasetProjectInode.get(datasetInodeId);
     if(projectInodeIdOpt) {
       boost::optional<INodeRow> projectInodeOpt = mProjectInodes.get(projectInodeIdOpt.get());
@@ -105,6 +116,7 @@ public:
   }
 
   int getProjectId(Int64 datasetInodeId) {
+    Guard guard(mLock);
     boost::optional<Int64> projectInodeIdOpt = mDatasetProjectInode.get(datasetInodeId);
     if(projectInodeIdOpt) {
       boost::optional<INodeRow> projectInodeOpt = mProjectInodes.get(projectInodeIdOpt.get());
@@ -119,6 +131,7 @@ public:
   }
 
   std::string getDatasetName(Int64 datasetInodeId) {
+    Guard guard(mLock);
     boost::optional<INodeRow> datasetInodeOpt = mDatasetInodes.get(datasetInodeId);
     if(datasetInodeOpt) {
       return datasetInodeOpt.get().mName;
@@ -127,6 +140,7 @@ public:
   }
 
   void removeDatasetByInodeId(Int64 datasetInodeId) {
+    Guard guard(mLock);
     boost::optional<INodeRow> datasetInodeOpt = mDatasetInodes.get(datasetInodeId);
     if(datasetInodeOpt) {
       //if possible, clean up DatasetRow too
@@ -136,6 +150,7 @@ public:
   }
 
   void removeProjectByInodeId(Int64 projectInodeId) {
+    Guard guard(mLock);
     boost::optional<INodeRow> projectInodeOpt = mProjectInodes.get(projectInodeId);
     if(projectInodeOpt) {
       //if possible, clean up ProjectRow and leftover DatasetRows
@@ -145,12 +160,16 @@ public:
   }
 
 private:
+  // The readers and the ops_log tailer share the cache, and its maps of a project's datasets.
+  typedef boost::lock_guard<boost::recursive_mutex> Guard;
+  boost::recursive_mutex mLock;
+
   Cache<Int64, INodeRow> mDatasetInodes;
   Cache<Int64, Int64> mDatasetProjectInode;
   Cache<Int64, INodeRow> mProjectInodes;
   Cache<std::string, int> mProjectNames;
   Cache<int, ProjectRow> mProjects;
-  Cache<int, PCKMap*> mProjectDatasets;
+  Cache<int, boost::shared_ptr<PCKMap>> mProjectDatasets;
   Cache<int, DatasetRow> mDatasets;
 
   INodeRow loadDatasetInode(Int64 inodeId, Ndb* hopsConnection, INodeTable& inodesTable) {
@@ -200,13 +219,13 @@ private:
   }
 
   DatasetRow loadDataset(std::string name, int projectId, Ndb* hopsworksConnection, DatasetTable& datasetTable) {
-    boost::optional<PCKMap*> opt = mProjectDatasets.get(projectId);
+    boost::optional<boost::shared_ptr<PCKMap>> opt = mProjectDatasets.get(projectId);
     DatasetRow dataset;
-    PCKMap* projectDatasets;
+    boost::shared_ptr<PCKMap> projectDatasets;
     if(opt) {
       projectDatasets = opt.get();
     } else {
-      projectDatasets = new PCKMap();
+      projectDatasets = boost::make_shared<PCKMap>();
       mProjectDatasets.put(projectId, projectDatasets);
     }
     if(projectDatasets->find(name) == projectDatasets->end()) {
@@ -243,9 +262,9 @@ private:
         boost::optional<ProjectRow> projectOpt = mProjects.get(projectNameOpt.get());
         if (projectOpt) {
           ProjectRow project = projectOpt.get();
-          boost::optional<PCKMap *> projectDatasetsOpt = mProjectDatasets.get(project.mId);
+          boost::optional<boost::shared_ptr<PCKMap>> projectDatasetsOpt = mProjectDatasets.get(project.mId);
           if (projectDatasetsOpt) {
-            PCKMap *projectDatasets = projectDatasetsOpt.get();
+            boost::shared_ptr<PCKMap> projectDatasets = projectDatasetsOpt.get();
             for (auto it = projectDatasets->begin(); it != projectDatasets->end(); it++) {
               mDatasets.remove(it->second);
             }
@@ -268,9 +287,9 @@ private:
     boost::optional<ProjectRow> projectOpt = mProjects.get(projectId);
     if (projectOpt) {
       ProjectRow project = projectOpt.get();
-      boost::optional<PCKMap *> projectDatasetsOpt = mProjectDatasets.get(project.mId);
+      boost::optional<boost::shared_ptr<PCKMap>> projectDatasetsOpt = mProjectDatasets.get(project.mId);
       if (projectDatasetsOpt) {
-        PCKMap *projectDatasets = projectDatasetsOpt.get();
+        boost::shared_ptr<PCKMap> projectDatasets = projectDatasetsOpt.get();
         for (auto it = projectDatasets->begin(); it != projectDatasets->end(); it++) {
           mDatasets.remove(it->second);
         }

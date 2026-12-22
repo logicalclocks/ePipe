@@ -33,19 +33,19 @@ struct INodeRow {
   std::string mName;
   Int64 mPartitionId = DONT_EXIST_INT64();
   Int64 mId = DONT_EXIST_INT64();
-  Int64 mSize;
+  Int64 mSize = 0;
   // Milliseconds since the epoch.
   Int64 mModificationTime = 0;
-  int mUserId;
-  int mGroupId;
+  int mUserId = 0;
+  int mGroupId = 0;
   std::string mUserName;
   std::string mGroupName;
 
-  int mLogicalTime;
-  FsOpType mOperation;
-  bool mIsDir;
-  Int8 mNumUserXAttrs;
-  Int8 mNumSysXAttrs;
+  int mLogicalTime = 0;
+  FsOpType mOperation = FsAdd;
+  bool mIsDir = false;
+  Int8 mNumUserXAttrs = 0;
+  Int8 mNumSysXAttrs = 0;
   // HopsFS logs mutations under a dataset directory only while this is set.
   bool mMetaEnabled = false;
   // The directory right below the dataset that holds the inode (INodeTable::topDir).
@@ -186,11 +186,49 @@ typedef std::vector<INodeRow> INodeVec;
 #define INODE_ID_UNIQUE_INDEX "inode_id_unique$unique"
 #define INODE_ID_INDEX "inode_idx"
 
+/*
+ * The top directory (INodeTable::topDir) of the files in each directory. The readers share it, since a directory that
+ * moves changes it for every directory below, whichever reader sees the move.
+ */
+class TopDirCache {
+public:
+  TopDirCache(int lru_cap, const char* prefix) : mByParent(lru_cap, prefix), mMoves(0) {
+  }
+
+  boost::optional<std::string> get(Int64 parentId) {
+    return mByParent.get(parentId);
+  }
+
+  Uint64 moves() {
+    boost::lock_guard<boost::mutex> guard(mLock);
+    return mMoves;
+  }
+
+  // Keeps top unless a directory moved since moves() gave `moves`, before the way up was read.
+  void put(Int64 parentId, const std::string& top, Uint64 moves) {
+    boost::lock_guard<boost::mutex> guard(mLock);
+    if (moves == mMoves) {
+      mByParent.put(parentId, top);
+    }
+  }
+
+  void directoryMoved() {
+    boost::lock_guard<boost::mutex> guard(mLock);
+    mMoves++;
+    mByParent.clear();
+  }
+
+private:
+  Cache<Int64, std::string> mByParent;
+  boost::mutex mLock;
+  Uint64 mMoves;
+};
+
 class INodeTable : public DBTable<INodeRow> {
 public:
 
   INodeTable(int lru_cap) : DBTable("hdfs_inodes"), mUsersTable(lru_cap),
-  mGroupsTable(lru_cap), mTopDirByParent(lru_cap, "TopDir") {
+  mGroupsTable(lru_cap), mTopDirs(CacheSingleton<TopDirCache>::getInstance(lru_cap, "TopDir")) {
     addColumn("parent_id");
     addColumn("name");
     addColumn("partition_id");
@@ -239,7 +277,7 @@ public:
   /*
    * The name of the directory right below the dataset that holds the inode: in a project's Users dataset, the
    * member whose home it is. Empty for the dataset itself, for a file in the dataset's root, and when an inode on the
-   * way up is gone. Cached by parent directory, so a renamed top directory keeps its old name here until restart.
+   * way up is gone.
    */
   std::string topDir(Ndb* connection, const INodeRow& inode, Int64 datasetId) {
     if (inode.mId == datasetId) {
@@ -248,10 +286,11 @@ public:
     if (inode.mParentId == datasetId) {
       return inode.mIsDir ? inode.mName : "";
     }
-    boost::optional<std::string> known = mTopDirByParent.get(inode.mParentId);
+    boost::optional<std::string> known = mTopDirs.get(inode.mParentId);
     if (known) {
       return *known;
     }
+    Uint64 moves = mTopDirs.moves();
     std::string top;
     Int64 id = inode.mParentId;
     // HopsFS's own path depth limit; a longer way up means a broken chain.
@@ -266,8 +305,12 @@ public:
       }
       id = dir.mParentId;
     }
-    mTopDirByParent.put(inode.mParentId, top);
+    mTopDirs.put(inode.mParentId, top, moves);
     return top;
+  }
+
+  void directoryMoved() {
+    mTopDirs.directoryMoved();
   }
 
   INodeRow withOwner(Ndb* connection, INodeRow row) {
@@ -394,7 +437,7 @@ public:
 private:
   UserTable mUsersTable;
   GroupTable mGroupsTable;
-  Cache<Int64, std::string> mTopDirByParent;
+  TopDirCache& mTopDirs;
   boost::optional<bool> mHasUniqueIdIndex;
 
 };

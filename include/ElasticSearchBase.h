@@ -35,11 +35,16 @@ public:
 
   std::string getMetrics() final override;
 
+  // Set while the index is rebuilt and search results are incomplete.
+  static std::atomic<bool> sRebuilding;
+
 protected:
   std::string getElasticSearchBulkUrl(std::string index);
   std::string getElasticSearchBulkUrl();
-  virtual ParsingResponse parseResponse(std::string response);
+  BulkResult parseResponse(unsigned int code, const std::string& response) override;
 
+  // Documents OpenSearch rejected since ePipe started.
+  std::atomic<Uint64> mRejectedDocuments;
   const bool mStats;
   MovingCountersSet* const mCounters;
   // The lanes and the metrics server share mCounters.

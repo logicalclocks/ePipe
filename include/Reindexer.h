@@ -27,13 +27,10 @@ class Reindexer {
 public:
   Reindexer(Ndb* hops_connection, Ndb* hopsworks_connection,
           const HttpClientConfig elastic_client_config, const std::string search_index, int
-          elastic_batch_size, int elastic_issue_time, int lru_cap);
+          elastic_batch_size, int elastic_issue_time, int lru_cap, int lanes);
   virtual ~Reindexer();
 
   void run();
-  // Writes the documents of one dataset and of the files already in it, as run() does for every dataset; nothing
-  // when the dataset is gone or has metadata off. Returns once OpenSearch has them.
-  void runDataset(Int64 datasetInodeId, int projectId);
 private:
   int copyFiles(INodeTable& inodesTable, Int64 datasetInodeId, int projectId, ULSet& inodesWithXAttrs);
   void copyXAttrs(const ULSet& inodesWithXAttrs, const ULSet& datasetInodeIds);

@@ -27,12 +27,14 @@
 #include "NdbDataReaders.h"
 #include "tables/XAttrTable.h"
 #include "DatasetProjectCache.h"
+#include "SubtreeWalker.h"
 
 typedef boost::unordered_map<Int64, bool> DatasetsIndexed;
 
 class FsMutationsDataReader : public NdbDataReader<FsMutationRow, MConn> {
 public:
-  FsMutationsDataReader(MConn connection, const bool hopsworks, const int lru_cap, const std::string search_index);
+  FsMutationsDataReader(MConn connection, const bool hopsworks, const int lru_cap, const std::string search_index,
+          SubtreeWalker* walker);
   virtual ~FsMutationsDataReader();
 private:
   INodeTable mInodesTable;
@@ -41,18 +43,21 @@ private:
   XAttrTable mXAttrTable;
   FsMutationsLogTable mFSLogTable;
   std::string mSearchIndex;
+  SubtreeWalker* mWalker;
 
   virtual void processAddedandDeleted(Fmq* data_batch, eBulk& bulk);
 
-  void createJSON(Fmq* pending, INodeMap& inodes, XAttrMap& xattrs, DatasetsIndexed& indexed, eBulk& bulk);
+  void createJSON(Fmq* pending, INodeMap& inodes, XAttrMap& xattrs, DatasetsIndexed& indexed, eBulk& bulk,
+          Fmq& movedDirectories);
 };
 
 class FsMutationsDataReaders : public NdbDataReaders<FsMutationRow, MConn>{
 public:
   FsMutationsDataReaders(MConn* connections, int num_readers, const bool hopsworks,
-          ProjectsElasticSearch* elastic, const int lru_cap, const std::string search_index) : NdbDataReaders(elastic){
+          ProjectsElasticSearch* elastic, const int lru_cap, const std::string search_index,
+          SubtreeWalker* walker) : NdbDataReaders(elastic){
     for(int i=0; i< num_readers; i++){
-      FsMutationsDataReader* dr = new FsMutationsDataReader(connections[i], hopsworks, lru_cap, search_index);
+      FsMutationsDataReader* dr = new FsMutationsDataReader(connections[i], hopsworks, lru_cap, search_index, walker);
       dr->start(i, this);
       mDataReaders.push_back(dr);
     }

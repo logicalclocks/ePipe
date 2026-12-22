@@ -21,7 +21,7 @@
 
 TimedRestBatcher::TimedRestBatcher(const HttpClientConfig elastic_client_config, int time_to_wait_before_inserting,
     int bulk_size, int lanes)
-    : mElasticConnetionFailed(false), mCurrentQueueSize(0), mTimeToWait(time_to_wait_before_inserting),
+    : mCurrentQueueSize(0), mTimeToWait(time_to_wait_before_inserting),
       mBatchSize(static_cast<Uint32>(bulk_size)), mShutdown(false) {
   for (int i = 0; i < std::max(1, lanes); i++) {
     mLanes.push_back(new Lane(elastic_client_config));
@@ -79,10 +79,13 @@ void TimedRestBatcher::addData(eBulk data) {
 
 void TimedRestBatcher::enqueue(int index, eBulk bulk) {
   Lane* lane = mLanes[index];
-  boost::lock_guard<boost::mutex> guard(lane->mLock);
+  boost::unique_lock<boost::mutex> lock(lane->mLock);
+  while (lane->mBytes > MAX_LANE_BYTES) {
+    lane->mChanged.wait_for(lock, boost::chrono::milliseconds(500));
+  }
   lane->mBytes += bulk.mJSONLength;
   lane->mPending.emplace_back(Utils::getCurrentTime(), std::move(bulk));
-  lane->mChanged.notify_one();
+  lane->mChanged.notify_all();
 }
 
 void TimedRestBatcher::runLane(int index) {
@@ -117,6 +120,7 @@ void TimedRestBatcher::runLane(int index) {
         lane->mPending.pop_front();
       }
       lane->mBytes -= bytes;
+      lane->mChanged.notify_all();
     }
     mCurrentQueueSize -= events;
     process(index, data);
@@ -124,37 +128,31 @@ void TimedRestBatcher::runLane(int index) {
   }
 }
 
-ParsingResponse TimedRestBatcher::httpPostRequest(int lane, std::string requestUrl, std::string json) {
+BulkResult TimedRestBatcher::httpPostRequest(int lane, const std::string& requestUrl, const std::string& json) {
   LOG_DEBUG("POST " << requestUrl << "\n" << json);
-  ptime t1 = Utils::getCurrentTime();
-  ParsingResponse resp = handleHttpRequestWithRetry(lane, requestUrl, json);
-  ptime t2 = Utils::getCurrentTime();
-  LOG_INFO("POST " << requestUrl << " [" << json.length() << "]  took " <<
-                   Utils::getTimeDiffInMilliseconds(t1, t2) << " msec");
-  return resp;
-}
-
-ParsingResponse TimedRestBatcher::handleHttpRequestWithRetry(int lane, std::string requestUrl, std::string json) {
-  ptime firstFailure;
+  ptime start = Utils::getCurrentTime();
   for (int attempt = 1;; attempt++) {
     HttpResponse res = mLanes[lane]->mHttpClient.post(requestUrl, json);
-    if (res.mSuccess) {
-      ParsingResponse pr = parseResponse(res.mResponse);
-      if (!pr.mRetryable) {
-        mElasticConnetionFailed = false;
-        return pr;
+    BulkResult result = res.mSuccess ? parseResponse(res.mCode, res.mResponse)
+                                     : BulkResult{BulkResult::RETRY, "unreachable", {}};
+    if (result.mOutcome != BulkResult::RETRY) {
+      {
+        boost::lock_guard<boost::mutex> guard(mFailureLock);
+        mLanes[lane]->mFailingSince = boost::none;
       }
+      LOG_INFO("POST " << requestUrl << " [" << json.length() << "]  took "
+               << Utils::getTimeDiffInMilliseconds(start, Utils::getCurrentTime()) << " msec");
+      return result;
     }
     if (attempt == 1) {
-      firstFailure = Utils::getCurrentTime();
       boost::lock_guard<boost::mutex> guard(mFailureLock);
-      if (!mElasticConnetionFailed) {
-        mTimeElasticConnectionFailed = firstFailure;
-        mElasticConnetionFailed = true;
-      }
+      mLanes[lane]->mFailingSince = Utils::getCurrentTime();
     }
-    LOG_ERROR("Failed to connect to elastic, " << Utils::getTimeDiffInSeconds(firstFailure, Utils::getCurrentTime())
-              << " seconds have passed since first failure");
+    if (attempt == 1 || attempt % 20 == 0) {
+      LOG_WARN("Lane " << lane << " retries its request to OpenSearch, attempt " << attempt << ", "
+               << Utils::getTimeDiffInSeconds(start, Utils::getCurrentTime()) << " seconds since the first: "
+               << result.mError);
+    }
     boost::this_thread::sleep(boost::posix_time::milliseconds(std::max(mTimeToWait, 1000)));
   }
 }
