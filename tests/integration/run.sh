@@ -453,6 +453,9 @@ wait_for "select count(*) from hops.hdfs_metadata_log" 0 "a folder that left the
 sql hops -e "UPDATE hdfs_inodes SET partition_id = 76, parent_id = 76 WHERE id = 74;
 $(insert_log "(4, 74, 3, 76, 76, 'sub', 0, 76, 76, 'sub'), (4, 75, 3, 74, 74, 'a.txt', 0, 74, 74, 'a.txt')")"
 wait_for "select count(*) from hops.hdfs_metadata_log" 0 "its return consumed"
+# A row of a dataset that was deleted after the file moved out of it, and one of a file that went with it.
+sql hops -e "$(insert_log "(999, 75, 4, 74, 74, 'a.txt', 3, 74, 74, 'a.txt'), (999, 998, 4, 999, 999, 'gone.txt', 3, 999, 999, 'gone.txt')")"
+wait_for "select count(*) from hops.hdfs_metadata_log" 0 "rows of a deleted dataset consumed"
 sleep 1
 cp "$WORK/bulk.jsonl" "$WORK/bulk-moves.jsonl"
 python3 -I "$HERE/check.py" moves "$WORK/bulk-moves.jsonl" || FAILED=1

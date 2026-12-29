@@ -48,6 +48,7 @@ private:
 
   virtual void processAddedandDeleted(Fmq* data_batch, eBulk& bulk);
 
+  bool movedOutOfDeletedDataset(const FsMutationRow& row);
   void createJSON(Fmq* pending, INodeMap& inodes, XAttrMap& xattrs, DatasetProjects& projects, eBulk& bulk,
           Fmq& movedDirectories);
 };

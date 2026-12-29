@@ -58,9 +58,8 @@ void FsMutationsDataReader::createJSON(Fmq* pending, INodeMap& inodes,
   for (Fmq::iterator it = pending->begin(); it != pending->end(); ++it) {
     FsMutationRow row = *it;
     if (mHopsworksEnabled && !projects[row.mDatasetINodeId]) {
-      if (row.mWalk) {
-        // Read by a walk before the dataset went: the file's own rows decide about its document, which may be in
-        // another dataset by now.
+      if (row.mWalk || movedOutOfDeletedDataset(row)) {
+        // The rows of the move decide about the document, which may be in another dataset by now.
         bulk.push(mFSLogTable.getLogRemovalHandler(row), row.mInodeId, row.mEventCreationTime, "");
         continue;
       }
@@ -196,6 +195,14 @@ void FsMutationsDataReader::createJSON(Fmq* pending, INodeMap& inodes,
       bulk.push(mFSLogTable.getLogRemovalHandler(row), row.mInodeId, row.mEventCreationTime, "");
     }
   }
+}
+
+// Whether the inode of a row whose dataset is gone still exists: it moved elsewhere before the dataset was deleted.
+bool FsMutationsDataReader::movedOutOfDeletedDataset(const FsMutationRow& row) {
+  Ndb* hops = mNdbConnection.hopsConnection;
+  return row.mOperation != FsDelete
+      && mInodesTable.getByInodeId(hops, row.mDatasetINodeId).mId != row.mDatasetINodeId
+      && mInodesTable.getByInodeId(hops, row.mInodeId).mId == row.mInodeId;
 }
 
 FsMutationsDataReader::~FsMutationsDataReader() {

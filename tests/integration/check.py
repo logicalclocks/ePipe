@@ -165,6 +165,8 @@ def moves(ops):
         expect(actions(ops, 72) == [], "a row of a file that has left the dataset writes nothing"),
         expect(inode_doc(ops, 75, top_dir="alice") and last_doc(ops, 75).get("top_dir") == "bob",
                "a file whose folder left the dataset and came back elsewhere gets its new top directory"),
+        expect(actions(ops, 75)[-1] == "update" and actions(ops, 998) == ["delete"],
+               "a row of a deleted dataset deletes only the document of a file that is gone too"),
         expect(xattr_names == {"note"}, "only xattrs of the user namespace indexed: %s" % sorted(xattr_names)),
     ])
 
