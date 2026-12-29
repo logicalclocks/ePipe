@@ -48,6 +48,8 @@ struct INodeRow {
   Int8 mNumSysXAttrs = 0;
   // HopsFS logs mutations under a dataset directory only while this is set.
   bool mMetaEnabled = false;
+  // HopsFS logs a file when it is closed, and logs nothing when one still being written is deleted.
+  bool mUnderConstruction = false;
   // The directory right below the dataset that holds the inode (INodeTable::topDir).
   std::string mTopDir;
 
@@ -272,6 +274,7 @@ public:
     addColumn("num_sys_xattrs");
     addColumn("meta_enabled");
     addColumn("modification_time");
+    addColumn("under_construction");
   }
 
   INodeRow getRow(NdbRecAttr* values[]) {
@@ -289,6 +292,7 @@ public:
     row.mNumSysXAttrs = values[10]->int8_value();
     row.mMetaEnabled = values[11]->isNULL() == 0 && values[11]->int8_value() == 1;
     row.mModificationTime = values[12]->isNULL() == 0 ? values[12]->int64_value() : 0;
+    row.mUnderConstruction = values[13]->isNULL() == 0 && values[13]->int8_value() == 1;
     return row;
   }
 

@@ -201,6 +201,9 @@ int Reindexer::copyFiles(INodeTable& inodesTable, Int64 datasetInodeId, int proj
     eBulk bulk;
     for (INodeVec::iterator it = inodes.begin(); it != inodes.end(); ++it) {
       INodeRow inode = *it;
+      if (inode.mUnderConstruction) {
+        continue;
+      }
       inode.mTopDir = dirInodeId != datasetInodeId ? topDir : inode.mIsDir ? inode.mName : "";
       if (inode.mIsDir) {
         dirs.push(std::make_pair(inode.mId, inode.mTopDir));
@@ -215,7 +218,9 @@ int Reindexer::copyFiles(INodeTable& inodesTable, Int64 datasetInodeId, int proj
     }
     mElasticSearch->addData(bulk);
     for (const INodeRow& inode : inodes) {
-      copyXAttrs(inode);
+      if (!inode.mUnderConstruction) {
+        copyXAttrs(inode);
+      }
     }
   }
   return copied;

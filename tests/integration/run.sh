@@ -384,7 +384,8 @@ VALUES (3, 3, 'photos', 50, 2, 2, 0, 0, 1, 0, 0, 1, 1700000000500),
        (50, 50, '2026', 52, 2, 2, 0, 0, 1, 0, 1, 0, 1700000000502),
        (52, 52, 'dog.png', 53, 2, 2, 9, 0, 0, 0, 1, 0, 1700000000503),
        (3, 3, 'plainset', 54, 2, 2, 0, 0, 1, 0, 0, 0, 1700000000504),
-       (54, 54, 'hidden.png', 55, 2, 2, 5, 0, 0, 0, 1, 0, 1700000000505);"
+       (54, 54, 'hidden.png', 55, 2, 2, 5, 0, 0, 0, 1, 0, 1700000000505),
+       (50, 50, 'part-0.tmp', 58, 2, 2, 0, 0, 0, 1, 1, 0, 1700000000508);"
 sql hopsworks -e "
 INSERT INTO dataset (id, inode_name, projectId, description, public_ds, searchable, dstype)
 VALUES (1050, 'photos', 119, 'photos', 0, 1, 0), (1051, 'plainset', 119, 'plain', 0, 0, 0);"
@@ -491,14 +492,19 @@ INSERT INTO hdfs_inodes (partition_id, parent_id, name, id, user_id, group_id, s
 VALUES (4, 4, 'reject.csv', 2001, 2, 2, 1, 0, 0, 0, 1, 0), (4, 4, 'busy.csv', 2002, 2, 2, 1, 0, 0, 0, 1, 0),
        (4, 4, 'too-large-1.csv', 2003, 2, 2, 1, 0, 0, 0, 1, 0), (4, 4, 'too-large-2.csv', 2004, 2, 2, 1, 0, 0, 0, 1, 0),
        (4, 4, 'xattrs.csv', 2005, 2, 2, 1, 0, 0, 0, 1, 0), (4, 4, 'after.csv', 2006, 2, 2, 1, 0, 0, 0, 1, 0);
-INSERT INTO hdfs_xattrs (inode_id, namespace, name, value, num_parts, \`index\`) VALUES (2005, 0, 'blob', X'FF41', 1, 0);
+INSERT INTO hdfs_xattrs (inode_id, namespace, name, value, num_parts, \`index\`) VALUES (2005, 0, 'blob', X'FF41', 1, 0),
+  (2005, 0, 'deep', REPEAT('[', 13000), 4, 0), (2005, 0, 'deep', REPEAT('[', 13000), 4, 1),
+  (2005, 0, 'deep', REPEAT('[', 13000), 4, 2), (2005, 0, 'deep', REPEAT('[', 13000), 4, 3),
+  (2005, 0, 'big', REPEAT('x', 13000), 6, 0), (2005, 0, 'big', REPEAT('x', 13000), 6, 1),
+  (2005, 0, 'big', REPEAT('x', 13000), 6, 2), (2005, 0, 'big', REPEAT('x', 13000), 6, 3),
+  (2005, 0, 'big', REPEAT('x', 13000), 6, 4), (2005, 0, 'big', REPEAT('x', 13000), 6, 5);
 $(insert_log "(4, 2001, 1, 4, 4, 'reject.csv', 0, 4, 4, 'reject.csv')")"
 wait_for "select count(*) from hops.hdfs_metadata_log" 0 "the log row of a rejected document consumed"
 sql hops -e "$(insert_log "(4, 2002, 1, 4, 4, 'busy.csv', 0, 4, 4, 'busy.csv')")"
 wait_for "select count(*) from hops.hdfs_metadata_log" 0 "a document OpenSearch was too busy for consumed"
 sql hops -e "$(insert_log "(4, 2003, 1, 4, 4, 'too-large-1.csv', 0, 4, 4, 'too-large-1.csv'), (4, 2004, 1, 4, 4, 'too-large-2.csv', 0, 4, 4, 'too-large-2.csv')")"
 wait_for "select count(*) from hops.hdfs_metadata_log" 0 "a request too large consumed"
-sql hops -e "$(insert_log "(4, 2005, 2, 1, 0, 'blob', 10, 4, 4, 'xattrs.csv'), (4, 2005, 3, 1, 0, 'a\"b', 13, 4, 4, 'xattrs.csv'), (4, 2006, 1, 4, 4, 'after.csv', 0, 4, 4, 'after.csv')")"
+sql hops -e "$(insert_log "(4, 2005, 2, 1, 0, 'blob', 10, 4, 4, 'xattrs.csv'), (4, 2005, 3, 1, 0, 'a\"b', 13, 4, 4, 'xattrs.csv'), (4, 2005, 4, 4, 0, 'deep', 10, 4, 4, 'xattrs.csv'), (4, 2005, 5, 6, 0, 'big', 10, 4, 4, 'xattrs.csv'), (4, 2006, 1, 4, 4, 'after.csv', 0, 4, 4, 'after.csv')")"
 wait_for "select count(*) from hops.hdfs_metadata_log" 0 "xattrs with unusual bytes and names consumed"
 sleep 1
 METRICS=$(python3 -I -c 'import sys, urllib.request; print(urllib.request.urlopen(sys.argv[1]).read().decode())' \

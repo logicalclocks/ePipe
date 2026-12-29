@@ -25,6 +25,37 @@
 
 #define XATTR_FIELD_NAME "xattr"
 
+// HopsFS takes about 1 MB per xattr. A value longer than this is indexed empty: a batch of such values would not
+// fit in memory, and a search finds little in them.
+#define MAX_INDEXED_XATTR_VALUE (64 * 1024)
+// Reading and writing JSON recurse once per level of nesting, on the stack of the thread. OpenSearch refuses a
+// document nested past its index.mapping.depth.limit of 20 anyway, and the value sits below doc.xattr.<name>.
+#define MAX_XATTR_JSON_DEPTH 16
+
+inline bool nestsAtMost(const std::string& json, int maxDepth) {
+  int depth = 0;
+  bool inString = false;
+  for (size_t i = 0; i < json.size(); i++) {
+    char c = json[i];
+    if (inString) {
+      if (c == '\\') {
+        i++;
+      } else if (c == '"') {
+        inString = false;
+      }
+    } else if (c == '"') {
+      inString = true;
+    } else if (c == '{' || c == '[') {
+      if (++depth > maxDepth) {
+        return false;
+      }
+    } else if (c == '}' || c == ']') {
+      depth--;
+    }
+  }
+  return true;
+}
+
 struct XAttrPartKey {
   Int64 mInodeId;
   Int8 mNamespace;
@@ -101,7 +132,7 @@ struct XAttrRow {
       mInodeId = vec[0].mInodeId;
       mNamespace = vec[0].mNamespace;
       mName = vec[0].mName;
-      mValue = combineValues(vec);
+      mValue = indexed(combineValues(vec));
     }
   }
 
@@ -116,7 +147,11 @@ struct XAttrRow {
     mInodeId = inodeId;
     mNamespace = ns;
     mName = name;
-    mValue = value;
+    mValue = indexed(value);
+  }
+
+  static std::string indexed(const std::string& value) {
+    return value.size() > MAX_INDEXED_XATTR_VALUE ? std::string() : value;
   }
 
   std::string to_upsert_json(std::string index, FsOpType operation){
@@ -185,7 +220,7 @@ private:
     rapidjson::Document doc;
     doc.Parse(getXAttrDoc(true).c_str());
     rapidjson::Document xattr(&doc.GetAllocator());
-    if (!xattr.Parse(mValue.c_str()).HasParseError()) {
+    if (nestsAtMost(mValue, MAX_XATTR_JSON_DEPTH) && !xattr.Parse(mValue.c_str()).HasParseError()) {
       doc["doc"][XATTR_FIELD_NAME][mName.c_str()] = xattr.Move();
       rapidjson::StringBuffer sbDoc;
       rapidjson::Writer<rapidjson::StringBuffer> docWriter(sbDoc);
@@ -285,7 +320,7 @@ private:
   std::string combineValues(XAttrPartVec& partVec){
     std::string value;
     for(auto & part : partVec){
-       value = value + part.mValue;
+       value += part.mValue;
     }
     return value;
   }
@@ -326,7 +361,8 @@ inline std::string tagsUpdateJson(const std::string& index, Int64 inodeId, const
       continue;
     }
     rapidjson::Document legacy;
-    if (legacy.Parse(x.mValue.c_str()).HasParseError() || !legacy.IsArray()) {
+    if (!nestsAtMost(x.mValue, MAX_XATTR_JSON_DEPTH) || legacy.Parse(x.mValue.c_str()).HasParseError()
+        || !legacy.IsArray()) {
       continue;
     }
     for (const rapidjson::Value& tag : legacy.GetArray()) {
@@ -342,7 +378,8 @@ inline std::string tagsUpdateJson(const std::string& index, Int64 inodeId, const
     }
     std::string schema = x.mName.substr(std::string(TAG_XATTR_PREFIX).size());
     rapidjson::Document envelope;
-    if (envelope.Parse(x.mValue.c_str()).HasParseError() || !envelope.IsObject()
+    if (!nestsAtMost(x.mValue, MAX_XATTR_JSON_DEPTH) || envelope.Parse(x.mValue.c_str()).HasParseError()
+        || !envelope.IsObject()
         || !envelope.HasMember("schema_id") || !envelope["schema_id"].IsInt()
         || !envelope.HasMember("value") || !envelope["value"].IsString()) {
       tags.erase(schema);

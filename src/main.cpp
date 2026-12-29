@@ -211,6 +211,24 @@ int main(int argc, char** argv) {
       LOG_WARN("Ignoring option " << option << ", which this version of ePipe does not have");
     }
 
+    // Values the code divides by, sizes its caches and threads with, or waits for.
+    const std::vector<std::pair<bool, std::string>> options = {
+      {lru_cap >= 1, "lru_cap is at least 1"},
+      {poll_maxTimeToWait >= 0, "poll_maxTimeToWait is not negative"},
+      {barrier == EPOCH || barrier == GCI, "barrier is 0 (EPOCH) or 1 (GCI)"},
+      {elastic_batch_size >= 1 && elastic_issue_time >= 1 && elastic_concurrency >= 1,
+       "elastic_batch, ewait_time and elastic_concurrency are at least 1"},
+      {max_pending_events >= 1 && eventbuffer_max_mb >= 1, "max_pending_events and eventbuffer_max_mb are at least 1"},
+      {mutations_tu.mWaitTime >= 0 && mutations_tu.mBatchSize >= 0 && mutations_tu.mNumReaders >= 0,
+       "the three values of fs_mutations_tu are not negative"},
+    };
+    for (const std::pair<bool, std::string>& option : options) {
+      if (!option.first) {
+        LOG_ERROR("Not starting: " << option.second);
+        return EXIT_FAILURE;
+      }
+    }
+
     if (connection_string.empty() || database_name.empty() ||
         meta_database_name.empty()) {
       LOG_ERROR(

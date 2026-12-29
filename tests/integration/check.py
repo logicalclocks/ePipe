@@ -98,6 +98,7 @@ def added(ops):
         expect(any(i == 50 and d.get("doc_type") == "ds" and d.get("name") == "photos" for a, i, d in ops if d),
                "photos' own document carries its name"),
         expect(not actions(ops, 55), "nothing in plainset, whose metadata is off, indexed"),
+        expect(not actions(ops, 58), "a file still being written left to the row HopsFS logs when it is closed"),
     ])
 
 
@@ -118,6 +119,10 @@ def moved(ops):
     ])
 
 
+def xattr_of(ops, inode_id, name):
+    return [d["xattr"][name] for a, i, d in ops if a == "update" and i == inode_id and name in d.get("xattr", {})]
+
+
 def faults(ops):
     scripts = [d["script"] for a, i, d in ops if a == "update" and i == 2005 and "script" in d]
     texts = [d["xattr"]["blob"] for a, i, d in ops if a == "update" and i == 2005 and "blob" in d.get("xattr", {})]
@@ -128,6 +133,9 @@ def faults(ops):
                "a request too large for OpenSearch sent in parts"),
         expect(inode_doc(ops, 2006, name="after.csv"), "indexing goes on after a rejected document"),
         expect(texts == ["\ufffdA"], "an xattr that is not UTF-8 sent as UTF-8: %s" % texts),
+        expect(xattr_of(ops, 2005, "deep") == ["[" * 52000],
+               "an xattr nested deeper than OpenSearch takes sent as text, not parsed"),
+        expect(xattr_of(ops, 2005, "big") == [""], "an xattr value over 64 KB sent empty"),
         expect([s["params"] for s in scripts] == [{"name": 'a"b'}] and 'a"b' not in scripts[0]["source"],
                "the name of a removed xattr passed to the script as a parameter"),
     ])

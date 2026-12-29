@@ -77,8 +77,9 @@ private:
   void setup();
   /*
    * Waits until RonDB holds a formatted HopsFS, then checks that the index was built from that
-   * file system. An unmarked index is taken as built from it. With reindex, a missing or other
-   * mark rebuilds the index; without, a lost or other file system exits with what to do.
+   * file system. An index that records no file system, or documents of another version of ePipe,
+   * is rebuilt. An index of another file system, or a RonDB that lost its file system, exits with
+   * what to do, unless reindex is set, which rebuilds.
    */
   void matchIndexToDatabase();
   // An Ndb for a tailer, with its event buffer capped: past the cap RonDB reports lost events,

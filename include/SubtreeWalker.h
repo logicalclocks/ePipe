@@ -68,6 +68,9 @@ public:
         children = inodes.getByParentId(connection, directory, directory);
       });
       for (const INodeRow& child : children) {
+        if (child.mUnderConstruction) {
+          continue;
+        }
         if (child.mIsDir) {
           directories.push(child.mId);
         }

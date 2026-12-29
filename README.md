@@ -59,6 +59,16 @@ HopsFS logs the rename of a directory within a dataset for the directory alone. 
 
 A document is written from what RonDB holds when the row is read, whatever the row says: a file renamed since is written under its new name, and one that has left the dataset since is left to the rows HopsFS logged for that.
 
+What is left out of the index, or stays in it:
+
+* An xattr value over 64 KB is indexed empty. A JSON value nested more than 16 levels deep is indexed as text.
+* Files still being written are skipped by a walk and a rebuild; HopsFS logs them when they are closed.
+* HopsFS logs nothing for a file that a rename with overwrite replaces, nor for a file deleted while it is written, so the document of such a file stays until the index is rebuilt. Hopsworks leaves it out of what a search returns, as its file is gone, but counts it.
+* `xattr` is mapped dynamically in one index for all projects. OpenSearch rejects a document whose xattr gives a field another type than an earlier document did, or adds a field past the index's field limit.
+* After all data nodes of RonDB failed at once, RonDB restarts from its last global checkpoint, up to a few seconds before the failure. Changes ePipe indexed after that checkpoint are then in the index and not in RonDB. Start ePipe with `reindex = true` once to rebuild the index.
+
+A walk and a rebuild read the files of one directory into memory at once, about 300 bytes each: raise the memory limit of ePipe for directories of millions of files.
+
 | Setting | Default | |
 |---------|---------|--|
 | `elastic_batch` | 5000 | bytes of JSON per bulk request |
