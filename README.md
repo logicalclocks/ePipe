@@ -7,7 +7,7 @@ Compatibility
 
 | Component | Version |
 |-----------|---------|
-| RonDB (NDB API, `libndbclient`) | 26.02 |
+| RonDB (NDB API, `librondbclient`) | 26.10 |
 | HopsFS schema (`hops` database) | 3.4.3.x, from `hops-metadata-dal-impl-ndb-enterprise` |
 | Hopsworks schema (`hopsworks` database) | `project`, `dataset` and `ops_log` as in Hopsworks 4 and 5 |
 
@@ -106,11 +106,11 @@ The script builds the image _epipe_build_ubuntu_24.04_ from the `build-env` stag
 
 ```
 epipe-0.23.0/bin/epipe
-epipe-0.23.0/lib/libndbclient.so.6.1.0
+epipe-0.23.0/lib/librondbclient.so.7.0.0
 epipe-0.23.0/conf/config.ini.template
 ```
 
-`bin/epipe` finds `libndbclient` in `../lib`. It needs the system OpenSSL 3 at run time.
+`bin/epipe` finds `librondbclient` in `../lib`. It needs the system OpenSSL 3 at run time.
 
 **Interactive mode**
 
@@ -144,14 +144,14 @@ apt-get install build-essential cmake libboost-system-dev libboost-date-time-dev
 * GCC with C++17
 * Boost 1.70 or higher
 * [RapidJson](http://rapidjson.org/) 1.1.0
-* RonDB 26.02, for the NDB API headers and `libndbclient`
+* RonDB 26.10, for the NDB API headers and `librondbclient`
 
 Untar RonDB in /usr/local/rondb:
 ```
 cd /usr/local
-wget https://repo.hops.works/master/rondb-26.02.18-linux-glibc2.28-x86_64.tar.gz
-tar xzf rondb-26.02.18-linux-glibc2.28-x86_64.tar.gz
-mv rondb-26.02.18-linux-glibc2.28-x86_64 rondb
+wget https://repo.hops.works/master/rondb-26.10.3-linux-glibc2.28-x86_64.tar.gz
+tar xzf rondb-26.10.3-linux-glibc2.28-x86_64.tar.gz
+mv rondb-26.10.3-linux-glibc2.28-x86_64 rondb
 ```
 
 Build ePipe; pass `-DNDB_DIR=<dir>` to cmake for RonDB elsewhere.

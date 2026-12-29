@@ -23,7 +23,7 @@ OpenSearch: it records the bulk requests ePipe sends and keeps the index and its
 
 | Variable | Value |
 |----------|-------|
-| `RONDB_DIR` | an extracted RonDB release, e.g. `rondb-26.02.18-linux-glibc2.28-x86_64` from `https://repo.hops.works/master/` |
+| `RONDB_DIR` | an extracted RonDB release, e.g. `rondb-26.10.3-linux-glibc2.28-x86_64` from `https://repo.hops.works/master/` |
 | `HOPS_SCHEMA_DIR` | `schema/` of `hops-metadata-dal-impl-ndb-enterprise` |
 | `HOPSWORKS_DDL` | `docker/migration/sql/ddl/V4.0.0__initial_tables.sql` of `hopsworks-ee` |
 | `EPIPE` | the binary, default `build/ePipe` |
@@ -33,7 +33,7 @@ OpenSearch: it records the bulk requests ePipe sends and keeps the index and its
 ## Run
 
 ```
-RONDB_DIR=/opt/rondb-26.02.18-linux-glibc2.28-x86_64 \
+RONDB_DIR=/opt/rondb-26.10.3-linux-glibc2.28-x86_64 \
 HOPS_SCHEMA_DIR=../hops-metadata-dal-impl-ndb-enterprise/schema \
 HOPSWORKS_DDL=../hopsworks-ee/docker/migration/sql/ddl/V4.0.0__initial_tables.sql \
 tests/integration/run.sh

@@ -23,7 +23,7 @@ mkdir $P/bin
 mkdir $P/conf
 mkdir $P/lib
 cp build/ePipe $P/bin/epipe
-cp ${NDB_DIR}/lib/libndbclient.so.[0-9]* $P/lib/
+cp ${NDB_DIR}/lib/librondbclient.so.[0-9]* $P/lib/
 cp config.ini.template $P/conf/
 tar -zcvf $PK $P
 echo "Done building ${P}"

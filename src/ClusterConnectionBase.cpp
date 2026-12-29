@@ -19,7 +19,7 @@
 
 #include "ClusterConnectionBase.h"
 
-// Defined by libndbclient; RonDB's mysqld sets it too (storage/ndb/plugin/ha_ndbcluster_connection.cc).
+// Defined by librondbclient; RonDB's mysqld sets it too (storage/ndb/plugin/ha_ndbcluster_connection.cc).
 extern int global_flag_skip_waiting_for_clean_cache;
 
 ClusterConnectionBase::ClusterConnectionBase(const char* connection_string,
@@ -44,7 +44,7 @@ Ndb_cluster_connection* ClusterConnectionBase::connect_to_cluster(const char *co
     LOG_FATAL("Failed to intialize NDB.\n\n");
   }
 
-  // After every data node is lost, libndbclient reconnects only once no Ndb object holds a cached
+  // After every data node is lost, librondbclient reconnects only once no Ndb object holds a cached
   // table definition, and ePipe's idle readers and lanes hold theirs for good. Table definitions
   // survive a system restart. An initial restart creates the tables anew: the tailers see their
   // events gone and exit, and an operation on a stale definition fails with a schema error.

@@ -1,13 +1,13 @@
 ARG UBUNTU_IMAGE=24.04
 
-# Toolchain plus the NDB API headers and libndbclient. docker-build.sh stops at
+# Toolchain plus the NDB API headers and librondbclient. docker-build.sh stops at
 # this stage and builds the mounted checkout in it.
 FROM ubuntu:${UBUNTU_IMAGE} AS build-env
 
-ARG RONDB_VERSION=26.02.18
+ARG RONDB_VERSION=26.10.3
 # SHA-256 of that version's tarballs. repo.hops.works publishes none: compute them when the version moves.
-ARG RONDB_SHA256_X86_64=1889168c019f65fe98e7477e23f602371cc0e8ca60a3a3ee92488bb215a2b895
-ARG RONDB_SHA256_ARM64_V8=b7d87c45371cef0311f50a0fc8716d426b6949af24e4a7594d2f94bbde855b14
+ARG RONDB_SHA256_X86_64=d6409483d16945c94005267a54138ab19e8d067a1ef10951441b224183531844
+ARG RONDB_SHA256_ARM64_V8=fc7661a3ba469ba7cdab5d3c6ea4305e57309881e11c8fdee7ea4820a07db8a6
 ARG TARGETARCH
 ARG userid=1000
 ARG groupid=1000
@@ -19,8 +19,8 @@ RUN apt-get update -y \
       libboost-thread-dev libboost-log-dev rapidjson-dev libssl-dev \
  && rm -rf /var/lib/apt/lists/*
 
-# Only the headers and libndbclient, not the OpenSSL the tarball bundles in lib/private:
-# libndbclient's RUNPATH is $ORIGIN/private, and with nothing there it loads Ubuntu's libssl3.
+# Only the headers and librondbclient, not the OpenSSL the tarball bundles in lib/private:
+# librondbclient's RUNPATH is $ORIGIN/private, and with nothing there it loads Ubuntu's libssl3.
 RUN if [ "${TARGETARCH}" = "arm64" ]; then \
         ARCHITECTURE="arm64_v8"; SHA256="${RONDB_SHA256_ARM64_V8}"; \
     else \
@@ -31,7 +31,7 @@ RUN if [ "${TARGETARCH}" = "arm64" ]; then \
  && echo "${SHA256}  /tmp/rondb.tar.gz" | sha256sum -c - \
  && mkdir -p /usr/local/rondb \
  && tar xzf /tmp/rondb.tar.gz -C /usr/local/rondb --strip-components=1 --wildcards \
-        "${RONDB}/include/*" "${RONDB}/lib/libndbclient.so*" \
+        "${RONDB}/include/*" "${RONDB}/lib/librondbclient.so*" \
  && rm /tmp/rondb.tar.gz
 
 # ubuntu:24.04 ships a user "ubuntu" that holds uid and gid 1000.
