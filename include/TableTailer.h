@@ -41,6 +41,8 @@ struct CatchUpConf {
   // A new Ndb for the tailer's events. After an event buffer overflow RonDB delivers nothing more
   // to the old one until new data arrives, which may be never.
   std::function<Ndb*()> mNewNdb;
+  // Told true once the tailer is subscribed to its log's events, and false when it no longer is.
+  std::function<void(bool)> mFollowing;
 };
 
 /*
@@ -168,7 +170,7 @@ TableTailer<TableRow>::TableTailer(Ndb* ndb, DBWatchTable<TableRow>* table,
 template<typename TableRow>
 TableTailer<TableRow>::TableTailer(Ndb* ndb, DBWatchTable<TableRow>* table,
     const int poll_maxTimeToWait, const Barrier barrier)
-: TableTailer(ndb, table, poll_maxTimeToWait, barrier, CatchUpConf{nullptr, nullptr, 0, nullptr}) {
+: TableTailer(ndb, table, poll_maxTimeToWait, barrier, CatchUpConf{nullptr, nullptr, 0, nullptr, nullptr}) {
 }
 
 template<typename TableRow>
@@ -277,6 +279,9 @@ void TableTailer<TableRow>::subscribe() {
       }
       LOG_INFO(mTable->getName() << " subscribed to its events");
       mSubscribedAt = Utils::getCurrentTime();
+      if (mCatchUp.mFollowing) {
+        mCatchUp.mFollowing(true);
+      }
       return;
     } catch (const NdbRetryableError& e) {
       if (attempt == 1 || attempt % 20 == 0) {
@@ -300,6 +305,9 @@ void TableTailer<TableRow>::unsubscribe() {
 template<typename TableRow>
 void TableTailer<TableRow>::resubscribe(const std::string& why, bool clusterFailure) {
   LOG_WARN(mTable->getName() << ": " << why << "; subscribing to its events again");
+  if (mCatchUp.mFollowing) {
+    mCatchUp.mFollowing(false);
+  }
   barrierChanged();
   mEpochEvents.clear();
   mEpochLost = false;

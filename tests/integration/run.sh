@@ -464,8 +464,18 @@ sleep 3
 wait_for "select count(*) from hops.hdfs_metadata_log" 1 "the log row of a directory's rename kept until OpenSearch has the directory"
 kill -9 "$EPIPE_PID"; wait "$EPIPE_PID" 2>/dev/null || true; EPIPE_PID=""
 rm "$WORK/hold"
-start_epipe held "hopsworks = true" "fs_mutations_tu = 500" "fs_mutations_tu = 5" "fs_mutations_tu = 2" "lru_cap = 1"
+start_epipe held "hopsworks = true" "fs_mutations_tu = 500" "fs_mutations_tu = 5" "fs_mutations_tu = 2" "lru_cap = 2"
 wait_for "select count(*) from hops.hdfs_metadata_log" 0 "the rename read again after ePipe was killed"
+# With room for two directories: bob is one of them when bob/sub is looked up, and then bob is renamed.
+sql hops -e "
+INSERT INTO hdfs_inodes (partition_id, parent_id, name, id, user_id, group_id, size, quota_enabled, is_dir, under_construction, logical_time, meta_enabled, num_user_xattrs, num_sys_xattrs)
+VALUES (70, 70, 'h.txt', 77, 2, 2, 1, 0, 0, 0, 1, 0, 0, 0), (76, 76, 'b.txt', 78, 2, 2, 1, 0, 0, 0, 1, 0, 0, 0);"
+for row in "(4, 77, 1, 70, 70, 'h.txt', 0, 70, 70, 'h.txt')" "(4, 78, 1, 76, 76, 'b.txt', 0, 76, 76, 'b.txt')" "(4, 75, 4, 74, 74, 'a.txt', 0, 74, 74, 'a.txt')"; do
+  sql hops -e "$(insert_log "$row")"
+  wait_for "select count(*) from hops.hdfs_metadata_log" 0 "a file's row consumed"
+done
+sql hops -e "UPDATE hdfs_inodes SET name = 'carol' WHERE id = 76; $(insert_log "(4, 76, 2, 4, 4, 'carol', 3, 4, 4, 'carol')")"
+wait_for "select count(*) from hops.hdfs_metadata_log" 0 "the rename of a cached directory consumed"
 sleep 1
 stop_epipe
 python3 -I "$HERE/check.py" held "$WORK/bulk.jsonl" || FAILED=1
@@ -488,11 +498,17 @@ wait_for "select count(*) from hops.hdfs_metadata_log" 0 "a request too large co
 sql hops -e "$(insert_log "(4, 2005, 2, 1, 0, 'blob', 10, 4, 4, 'xattrs.csv'), (4, 2005, 3, 1, 0, 'a\"b', 13, 4, 4, 'xattrs.csv'), (4, 2006, 1, 4, 4, 'after.csv', 0, 4, 4, 'after.csv')")"
 wait_for "select count(*) from hops.hdfs_metadata_log" 0 "xattrs with unusual bytes and names consumed"
 sleep 1
-if python3 -I -c 'import sys, urllib.request; print(urllib.request.urlopen(sys.argv[1]).read().decode())' \
-    "http://127.0.0.1:$METRICS_PORT/metrics" | grep -qx "epipe_fs_rejected_documents_total 1"; then
+METRICS=$(python3 -I -c 'import sys, urllib.request; print(urllib.request.urlopen(sys.argv[1]).read().decode())' \
+    "http://127.0.0.1:$METRICS_PORT/metrics")
+if grep -qx "epipe_fs_rejected_documents_total 1" <<< "$METRICS"; then
   echo "PASS the metrics count the rejected document"
 else
   echo "FAIL the metrics do not count the rejected document"; FAILED=1
+fi
+if grep -qx "epipe_fs_following_logs 1" <<< "$METRICS"; then
+  echo "PASS the metrics say ePipe follows the logs"
+else
+  echo "FAIL the metrics do not say ePipe follows the logs"; FAILED=1
 fi
 stop_epipe
 expect_log faults "OpenSearch rejected document reject: 400 mapper_parsing_exception" "the rejected document logged"

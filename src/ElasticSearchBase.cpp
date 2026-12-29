@@ -21,7 +21,7 @@
 #include "Admission.h"
 
 std::atomic<bool> ElasticSearchBase::sRebuilding(false);
-std::atomic<bool> ElasticSearchBase::sFollowingLogs(false);
+std::atomic<int> ElasticSearchBase::sLogsNotFollowed(1);
 
 ElasticSearchBase::ElasticSearchBase(const HttpClientConfig
 elastic_client_config, int time_to_wait_before_inserting, int bulk_size, int lanes,
@@ -110,7 +110,7 @@ std::string ElasticSearchBase::getMetrics(){
   }
   out << "epipe_fs_rejected_documents_total " << mRejectedDocuments << std::endl;
   out << "epipe_fs_rebuilding " << (sRebuilding ? 1 : 0) << std::endl;
-  out << "epipe_fs_following_logs " << (sFollowingLogs ? 1 : 0) << std::endl;
+  out << "epipe_fs_following_logs " << (sLogsNotFollowed == 0 ? 1 : 0) << std::endl;
   boost::lock_guard<boost::mutex> guard(mCountersLock);
   out << mCounters->getMetrics(mCurrentQueueSize, failing, failedSince);
   return out.str();

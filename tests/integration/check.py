@@ -170,7 +170,11 @@ def moves(ops):
 
 
 def held(ops):
-    return expect(last_doc(ops, 70).get("name") == "held-dir", "the directory indexed under its new name")
+    return all([
+        expect(last_doc(ops, 70).get("name") == "held-dir", "the directory indexed under its new name"),
+        expect(last_doc(ops, 75).get("top_dir") == "carol",
+               "a file two directories down gets the new top directory when only its parent was still cached"),
+    ])
 
 
 def fallback(ops):

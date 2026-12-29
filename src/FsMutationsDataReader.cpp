@@ -58,6 +58,12 @@ void FsMutationsDataReader::createJSON(Fmq* pending, INodeMap& inodes,
   for (Fmq::iterator it = pending->begin(); it != pending->end(); ++it) {
     FsMutationRow row = *it;
     if (mHopsworksEnabled && !projects[row.mDatasetINodeId]) {
+      if (row.mWalk) {
+        // Read by a walk before the dataset went: the file's own rows decide about its document, which may be in
+        // another dataset by now.
+        bulk.push(mFSLogTable.getLogRemovalHandler(row), row.mInodeId, row.mEventCreationTime, "");
+        continue;
+      }
       // Outside a project's own datasets (DatasetRow::isIndexed). Deleting rather than dropping
       // the event also removes a document an older ePipe indexed for the file.
       LOG_DEBUG("Dataset " << row.mDatasetINodeId << " is not indexed, deleting " << row.mInodeId);

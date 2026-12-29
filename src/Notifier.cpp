@@ -56,6 +56,8 @@ void Notifier::start() {
 
   ptime t1 = getCurrentTime();
 
+  ElasticSearchBase::sLogsNotFollowed = (mMutationsTU.isEnabled() ? 1 : 0) + (mHopsworksEnabled ? 1 : 0);
+
   if (mMutationsTU.isEnabled()) {
     mFsMutationsDataReaders->start();
     mSubtreeWalker->start();
@@ -72,7 +74,6 @@ void Notifier::start() {
   }
 
   ptime t2 = getCurrentTime();
-  ElasticSearchBase::sFollowingLogs = true;
   LOG_INFO("ePipe started in " << getTimeDiffInMilliseconds(t1, t2) << " msec");
 
   if (mMutationsTU.isEnabled()) {
@@ -156,12 +157,13 @@ void Notifier::setup() {
   }
 
 
+  auto logFollowed = [](bool followed) { ElasticSearchBase::sLogsNotFollowed += followed ? -1 : 1; };
   if (mMutationsTU.isEnabled()) {
     Admission* admission = new Admission(mMaxPendingEvents);
     Admission::registerFor(LogType::FSLOG, admission);
     mFsMutationsTableTailer = new FsMutationsTableTailer(create_event_ndb_connection(mDatabaseName),
         mPollMaxTimeToWait, mBarrier, CatchUpConf{create_ndb_connection(mDatabaseName), admission,
-        static_cast<size_t>(mMaxPendingEvents / 2), [this]() { return create_event_ndb_connection(mDatabaseName); }});
+        static_cast<size_t>(mMaxPendingEvents / 2), [this]() { return create_event_ndb_connection(mDatabaseName); }, logFollowed});
 
     MConn* mutations_connections = new MConn[mMutationsTU.mNumReaders];
     for (int i = 0; i < mMutationsTU.mNumReaders; i++) {
@@ -184,7 +186,7 @@ void Notifier::setup() {
     Admission::registerFor(LogType::HOPSWORKSLOG, admission);
     mhopsworksOpsLogTailer = new HopsworksOpsLogTailer(create_event_ndb_connection(mMetaDatabaseName),
         mPollMaxTimeToWait, mBarrier, CatchUpConf{create_ndb_connection(mMetaDatabaseName), admission,
-        static_cast<size_t>(capacity / 2), [this]() { return create_event_ndb_connection(mMetaDatabaseName); }},
+        static_cast<size_t>(capacity / 2), [this]() { return create_event_ndb_connection(mMetaDatabaseName); }, logFollowed},
         mProjectsElasticSearch, mLRUCap, mElasticSearchIndex,
         [this](Int64 datasetInodeId) { indexDataset(datasetInodeId); });
   }

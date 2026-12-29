@@ -25,7 +25,7 @@
 
 struct UserRow {
 
-  UserRow() {
+  UserRow() : mId(DONT_EXIST_INT()) {
 
   }
 
@@ -93,7 +93,9 @@ public:
     }
     LOG_DEBUG("get user from the database " << id);
     UserRow row = doRead(connection, id);
-    UsersCache::getInstance().put(row.mId, row);
+    if (row.mId == id) {
+      UsersCache::getInstance().put(id, row);
+    }
     return row;
   }
 

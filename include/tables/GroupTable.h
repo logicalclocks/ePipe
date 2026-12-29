@@ -25,7 +25,7 @@
 
 struct GroupRow {
 
-  GroupRow() {
+  GroupRow() : mId(DONT_EXIST_INT()) {
 
   }
 
@@ -93,7 +93,9 @@ public:
     }
     LOG_DEBUG("get group from the database " << id);
     GroupRow row = doRead(connection, id);
-    GroupsCache::getInstance().put(row.mId, row);
+    if (row.mId == id) {
+      GroupsCache::getInstance().put(id, row);
+    }
     return row;
   }
 

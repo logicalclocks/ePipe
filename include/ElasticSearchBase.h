@@ -37,8 +37,8 @@ public:
 
   // Set while the index is rebuilt and search results are incomplete.
   static std::atomic<bool> sRebuilding;
-  // Set once ePipe reads the logs, after it has waited for RonDB and OpenSearch and rebuilt the index if need be.
-  static std::atomic<bool> sFollowingLogs;
+  // The logs whose events ePipe does not get: all while it waits for RonDB or OpenSearch at start or rebuilds the index.
+  static std::atomic<int> sLogsNotFollowed;
 
 protected:
   std::string getElasticSearchBulkUrl(std::string index);

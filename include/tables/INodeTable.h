@@ -211,7 +211,7 @@ public:
     return mChanges;
   }
 
-  // Keeps the directories of one way up, unless an inode left its place since changes() gave `changes`, before the
+  // Keeps the directories of one way up, unless the cache was emptied or an inode left its place since changes() gave `changes`, before the
   // way up was read.
   void put(const std::vector<Int64>& directories, Int64 datasetId, const std::string& top, Uint64 changes) {
     boost::lock_guard<boost::mutex> guard(mLock);
@@ -219,7 +219,9 @@ public:
       return;
     }
     if (mDirectories.size() + directories.size() > mCapacity) {
-      mDirectories.clear();
+      // `directories` may end below one that was cached, so without that one it is not kept either.
+      clear();
+      return;
     }
     for (Int64 directory : directories) {
       mDirectories[directory] = std::make_pair(datasetId, top);
@@ -235,11 +237,17 @@ public:
       mChanges++;
     }
     if (mDirectories.find(inodeId) != mDirectories.end()) {
-      mDirectories.clear();
+      clear();
     }
   }
 
 private:
+  // A change, since a way up being read may end at a directory that was cached.
+  void clear() {
+    mDirectories.clear();
+    mChanges++;
+  }
+
   const size_t mCapacity;
   boost::mutex mLock;
   boost::unordered_map<Int64, std::pair<Int64, std::string>> mDirectories;
@@ -420,6 +428,10 @@ public:
     }
 
     INodeVec inodes = doRead(connection, anyVec);
+    // A row that is not there comes back empty.
+    inodes.erase(std::remove_if(inodes.begin(), inodes.end(), [&](const INodeRow& row) {
+      return mutationsByInode.find(row.mId) == mutationsByInode.end();
+    }), inodes.end());
 
     UISet user_ids, group_ids;
     for (INodeVec::iterator it = inodes.begin(); it != inodes.end(); ++it) {
