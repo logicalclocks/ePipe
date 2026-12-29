@@ -309,6 +309,11 @@ inline bool isTagXAttr(Int8 ns, const std::string& name) {
   return ns == USER_XATTR_NAMESPACE && (name == LEGACY_TAGS_XATTR || name.rfind(TAG_XATTR_PREFIX, 0) == 0);
 }
 
+// Indexed under "xattr". HopsFS lets only its superuser read the trusted and system namespaces, so they stay out.
+inline bool isPlainXAttr(Int8 ns, const std::string& name) {
+  return ns == USER_XATTR_NAMESPACE && !isTagXAttr(ns, name);
+}
+
 /*
  * The update that sets the inode's whole "tags" field from all its xattrs, so that no event drops a sibling tag
  * and a retry writes the same. A per-schema tag wins over the legacy entry of the same schema; one that is not a

@@ -97,14 +97,6 @@ public:
     return row;
   }
 
-  std::string getFromCache(int id) {
-    boost::optional<UserRow> user_ptr = UsersCache::getInstance().get(id);
-    if (user_ptr) {
-      return user_ptr.get().mName;
-    }
-    return DONT_EXIST_STR();
-  }
-
 };
 
 

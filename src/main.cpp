@@ -56,7 +56,6 @@ int main(int argc, char** argv) {
     int eventbuffer_max_mb = 128;
 
     int lru_cap = DEFAULT_MAX_CAPACITY;
-    bool recovery = true;
     bool stats = true;
 
     Barrier barrier = EPOCH;
@@ -120,8 +119,6 @@ int main(int argc, char** argv) {
          po::value<int>(&eventbuffer_max_mb)->default_value(eventbuffer_max_mb),
          "cap in MB on each RonDB event buffer; past it events are read from the log table instead")
         ("lru_cap", po::value<int>(&lru_cap)->default_value(lru_cap), "LRU Cache max capacity")
-        ("recovery", po::value<bool>(&recovery)->default_value(recovery),
-         "enable or disable startup recovery")
         ("stats", po::value<bool>(&stats)->default_value(stats),
          "enable or disable the metrics server")
         ("metricsServer", po::value<std::string>(&metricsServer)->default_value
@@ -231,7 +228,7 @@ int main(int argc, char** argv) {
                                      hopsworks, elastic_index,
                                      elastic_batch_size, elastic_issue_time,
                                      lru_cap,
-                                     recovery, stats, barrier,
+                                     stats, barrier,
                                      reindex, metricsServer, elastic_concurrency,
                                      max_pending_events, eventbuffer_max_mb);
     notifer->start();

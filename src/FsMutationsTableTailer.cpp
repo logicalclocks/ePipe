@@ -19,6 +19,7 @@
 
 #include "FsMutationsTableTailer.h"
 #include "Utils.h"
+#include "tables/INodeTable.h"
 
 //const static ptime EPOCH_TIME(boost::gregorian::date(1970,1,1)); 
 
@@ -33,6 +34,9 @@ FsMutationsTableTailer::FsMutationsTableTailer(Ndb* ndb, const int poll_maxTimeT
 }
 
 void FsMutationsTableTailer::handleEvent(NdbDictionary::Event::TableEvent eventType, FsMutationRow pre, FsMutationRow row) {
+  if (row.isINodeOperation() && row.mOperation != FsUpdate) {
+    CacheSingleton<TopDirCache>::getInstance().placeChanged(row.mInodeId, row.mOperation == FsAdd);
+  }
   mLock.lock();
   mCurrentPriorityQueue->push(row);
   int size = mCurrentPriorityQueue->size();

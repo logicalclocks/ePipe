@@ -87,7 +87,6 @@ void Reindexer::run() {
   int totalDatasets = 0;
   DatasetInfoMap dsInfoMap;
 
-  ULSet inodesWithXAttrs;
   ProjectVec allProjects = read("Reading the projects", [&]() {
     ProjectVec rows;
     projectsTable.getAll(metaConn);
@@ -140,9 +139,7 @@ void Reindexer::run() {
       bulk.push(datasetInode.mId, Utils::getCurrentTime(), datasetInode.to_create_json(
           mSearchIndex, datasetInode.mId, dataset.mProjectId));
       mElasticSearch->addData(bulk);
-      if (datasetInode.has_xattrs()) {
-        inodesWithXAttrs.insert(datasetInode.mId);
-      }
+      copyXAttrs(datasetInode);
 
       dsInfoMap[datasetInode.mId] = DatasetInfo(dataset.mProjectId, dataset.mDatasetName);
       totalDatasets++;
@@ -157,15 +154,12 @@ void Reindexer::run() {
 
   DatasetInodesVec datasetStats;
 
-  ULSet datasetInodeIds;
-
   for (DatasetInfoMap::iterator mapIt = dsInfoMap.begin(); mapIt != dsInfoMap.end(); ++mapIt) {
     Int64 datasetInodeId = mapIt->first;
     int projectId = mapIt->second.mProjectId;
     LOG_INFO("Copy Dataset " << mapIt->second.mName  << " [" << datasetInodeId << "]");
 
-    datasetInodeIds.insert(datasetInodeId);
-    int datasetInodes = copyFiles(inodesTable, datasetInodeId, projectId, inodesWithXAttrs);
+    int datasetInodes = copyFiles(inodesTable, datasetInodeId, projectId);
     totalInodes += datasetInodes;
     datasetStats.push_back(DatasetInodes(datasetInodeId, datasetInodes));
     datasets++;
@@ -183,8 +177,6 @@ void Reindexer::run() {
     LOG_INFO("Dataset [ " << dsi.mDatasetId << ", " << dsInfoMap[dsi.mDatasetId].mName << " ] has " << dsi.mTotalNumberOfInodes << " files/dirs.");
   }
 
-  copyXAttrs(inodesWithXAttrs, datasetInodeIds);
-
   mElasticSearch->shutdown();
   mElasticSearch->waitToFinish();
   LOG_INFO((projects + datasets + totalInodes - nonExistentProject) << " documents were added to Elasticsearch "
@@ -192,14 +184,14 @@ void Reindexer::run() {
   LOG_INFO("Reindexing done in " << Utils::getTimeDiffInMilliseconds(start, Utils::getCurrentTime()) << " msec");
 }
 
-int Reindexer::copyFiles(INodeTable& inodesTable, Int64 datasetInodeId, int projectId, ULSet& inodesWithXAttrs) {
+int Reindexer::copyFiles(INodeTable& inodesTable, Int64 datasetInodeId, int projectId) {
   // Each directory with the directory right below the dataset that holds it.
-  std::queue<std::pair<Int64, std::string>> dirs;
+  std::stack<std::pair<Int64, std::string>> dirs;
   dirs.push(std::make_pair(datasetInodeId, std::string()));
   int copied = 0;
   while (!dirs.empty()) {
-    Int64 dirInodeId = dirs.front().first;
-    std::string topDir = dirs.front().second;
+    Int64 dirInodeId = dirs.top().first;
+    std::string topDir = dirs.top().second;
     dirs.pop();
     LOG_DEBUG("Copy Dir " << dirInodeId << " : remaining " << dirs.size() << " dirs");
     //The partition id is the parent id for all files and directories under project subtree
@@ -213,9 +205,6 @@ int Reindexer::copyFiles(INodeTable& inodesTable, Int64 datasetInodeId, int proj
       if (inode.mIsDir) {
         dirs.push(std::make_pair(inode.mId, inode.mTopDir));
       }
-      if (inode.has_xattrs()) {
-        inodesWithXAttrs.insert(inode.mId);
-      }
       bulk.push(inode.mId, Utils::getCurrentTime(), inode.to_create_json(mSearchIndex, datasetInodeId, projectId));
       copied++;
       // A request takes whole bulks, and OpenSearch limits the size of a request.
@@ -225,46 +214,33 @@ int Reindexer::copyFiles(INodeTable& inodesTable, Int64 datasetInodeId, int proj
       }
     }
     mElasticSearch->addData(bulk);
+    for (const INodeRow& inode : inodes) {
+      copyXAttrs(inode);
+    }
   }
   return copied;
 }
 
-void Reindexer::copyXAttrs(const ULSet& inodesWithXAttrs, const ULSet& datasetInodeIds) {
-  XAttrTable xAttrTable;
-  int numXAttrs = 0;
-  int nonExistentXAttrs = 0;
-  int nonExistentXAttrsForDatasets = 0;
-  for (ULSet::const_iterator it = inodesWithXAttrs.begin(); it != inodesWithXAttrs.end(); ++it) {
-    Int64 inodeId = *it;
-    eBulk bulk;
-    XAttrVec xattrs = read("Reading a file's xattrs", [&]() {
-      return xAttrTable.getByInodeId(mHopsConnection, inodeId);
-    });
-    bool tagged = false;
-    for (XAttrVec::iterator xit = xattrs.begin(); xit != xattrs.end(); ++xit) {
-      XAttrRow xAttrRow = *xit;
-      if (xAttrRow.mInodeId == inodeId && isTagXAttr(xAttrRow.mNamespace, xAttrRow.mName)) {
-        tagged = true;
-      } else if (xAttrRow.mInodeId == inodeId) {
-        bulk.push(xAttrRow.mInodeId, Utils::getCurrentTime(), xAttrRow.to_upsert_json(mSearchIndex));
-      } else if (datasetInodeIds.find(inodeId) == datasetInodeIds.end()) {
-        LOG_WARN("XAttrs doesn't exists for [" << inodeId << "] - " << xAttrRow.to_string());
-        nonExistentXAttrs++;
-      } else {
-        LOG_DEBUG("Dataset [" << inodeId << "] does not have Xattrs attached");
-        nonExistentXAttrsForDatasets++;
-      }
-      numXAttrs++;
-    }
-    mElasticSearch->addData(bulk);
-    if (tagged) {
-      eBulk tagsBulk;
-      tagsBulk.push(inodeId, Utils::getCurrentTime(), tagsUpdateJson(mSearchIndex, inodeId, xattrs));
-      mElasticSearch->addData(tagsBulk);
+void Reindexer::copyXAttrs(const INodeRow& inode) {
+  if (!inode.has_xattrs()) {
+    return;
+  }
+  XAttrVec xattrs = read("Reading a file's xattrs", [&]() {
+    return mXAttrTable.getByInodeId(mHopsConnection, inode.mId);
+  });
+  eBulk bulk;
+  bool tagged = false;
+  for (XAttrRow& xattr : xattrs) {
+    if (isTagXAttr(xattr.mNamespace, xattr.mName)) {
+      tagged = true;
+    } else if (isPlainXAttr(xattr.mNamespace, xattr.mName)) {
+      bulk.push(inode.mId, Utils::getCurrentTime(), xattr.to_upsert_json(mSearchIndex));
     }
   }
-  LOG_INFO((numXAttrs - nonExistentXAttrs - nonExistentXAttrsForDatasets) << " XAttrs added, "
-  << nonExistentXAttrs << " doesn't exists");
+  if (tagged) {
+    bulk.push(inode.mId, Utils::getCurrentTime(), tagsUpdateJson(mSearchIndex, inode.mId, xattrs));
+  }
+  mElasticSearch->addData(bulk);
 }
 
 Reindexer::~Reindexer() {

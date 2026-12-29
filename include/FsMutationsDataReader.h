@@ -29,7 +29,8 @@
 #include "DatasetProjectCache.h"
 #include "SubtreeWalker.h"
 
-typedef boost::unordered_map<Int64, bool> DatasetsIndexed;
+// The project of each dataset ePipe indexes, none for one it does not.
+typedef boost::unordered_map<Int64, boost::optional<int>> DatasetProjects;
 
 class FsMutationsDataReader : public NdbDataReader<FsMutationRow, MConn> {
 public:
@@ -47,7 +48,7 @@ private:
 
   virtual void processAddedandDeleted(Fmq* data_batch, eBulk& bulk);
 
-  void createJSON(Fmq* pending, INodeMap& inodes, XAttrMap& xattrs, DatasetsIndexed& indexed, eBulk& bulk,
+  void createJSON(Fmq* pending, INodeMap& inodes, XAttrMap& xattrs, DatasetProjects& projects, eBulk& bulk,
           Fmq& movedDirectories);
 };
 

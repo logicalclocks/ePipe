@@ -51,7 +51,7 @@ struct INodeRow {
   // The directory right below the dataset that holds the inode (INodeTable::topDir).
   std::string mTopDir;
 
-  bool has_xattrs(){
+  bool has_xattrs() const {
     return mNumUserXAttrs > 0 ||  mNumSysXAttrs > 0;
   }
 
@@ -187,41 +187,63 @@ typedef std::vector<INodeRow> INodeVec;
 #define INODE_ID_INDEX "inode_idx"
 
 /*
- * The top directory (INodeTable::topDir) of the files in each directory. The readers share it, since a directory that
- * moves changes it for every directory below, whichever reader sees the move.
+ * The dataset that holds each directory and the top directory (INodeTable::topDir) of what is in it. The readers share
+ * it, since a directory that moves changes both for every directory below. Whenever it holds a directory it also holds
+ * each one between that and the dataset, so a change of an inode it does not hold leaves it right; that is why it is
+ * emptied when full instead of dropping single entries.
  */
 class TopDirCache {
 public:
-  TopDirCache(int lru_cap, const char* prefix) : mByParent(lru_cap, prefix), mMoves(0) {
+  TopDirCache(int capacity, const char* prefix) : mCapacity(std::max(1, capacity)), mChanges(0) {
   }
 
-  boost::optional<std::string> get(Int64 parentId) {
-    return mByParent.get(parentId);
-  }
-
-  Uint64 moves() {
+  boost::optional<std::string> get(Int64 directoryId, Int64 datasetId) {
     boost::lock_guard<boost::mutex> guard(mLock);
-    return mMoves;
+    auto it = mDirectories.find(directoryId);
+    if (it == mDirectories.end() || it->second.first != datasetId) {
+      return boost::none;
+    }
+    return it->second.second;
   }
 
-  // Keeps top unless a directory moved since moves() gave `moves`, before the way up was read.
-  void put(Int64 parentId, const std::string& top, Uint64 moves) {
+  Uint64 changes() {
     boost::lock_guard<boost::mutex> guard(mLock);
-    if (moves == mMoves) {
-      mByParent.put(parentId, top);
+    return mChanges;
+  }
+
+  // Keeps the directories of one way up, unless an inode left its place since changes() gave `changes`, before the
+  // way up was read.
+  void put(const std::vector<Int64>& directories, Int64 datasetId, const std::string& top, Uint64 changes) {
+    boost::lock_guard<boost::mutex> guard(mLock);
+    if (changes != mChanges) {
+      return;
+    }
+    if (mDirectories.size() + directories.size() > mCapacity) {
+      mDirectories.clear();
+    }
+    for (Int64 directory : directories) {
+      mDirectories[directory] = std::make_pair(datasetId, top);
     }
   }
 
-  void directoryMoved() {
+  // Called for each logged change of an inode's place, before any later row is read. An Add is one too: a directory
+  // moved in from where HopsFS logs nothing.
+  void placeChanged(Int64 inodeId, bool added) {
     boost::lock_guard<boost::mutex> guard(mLock);
-    mMoves++;
-    mByParent.clear();
+    // A new file's Add must not keep the ways up being read from being kept.
+    if (!added) {
+      mChanges++;
+    }
+    if (mDirectories.find(inodeId) != mDirectories.end()) {
+      mDirectories.clear();
+    }
   }
 
 private:
-  Cache<Int64, std::string> mByParent;
+  const size_t mCapacity;
   boost::mutex mLock;
-  Uint64 mMoves;
+  boost::unordered_map<Int64, std::pair<Int64, std::string>> mDirectories;
+  Uint64 mChanges;
 };
 
 class INodeTable : public DBTable<INodeRow> {
@@ -267,50 +289,50 @@ public:
     key[0] = parentId;
     key[2] = partitionId;
     INodeVec inodes = doRead(connection, "c1", key, partitionId);
-    INodeVec results;
-    for(INodeVec::iterator it = inodes.begin(); it!=inodes.end(); ++it){
-      results.push_back(withOwner(connection, *it));
+    for (INodeRow& inode : inodes) {
+      inode.mUserName = mUsersTable.get(connection, inode.mUserId).mName;
+      inode.mGroupName = mGroupsTable.get(connection, inode.mGroupId).mName;
     }
-    return results;
+    return inodes;
   }
 
   /*
    * The name of the directory right below the dataset that holds the inode: in a project's Users dataset, the
-   * member whose home it is. Empty for the dataset itself, for a file in the dataset's root, and when an inode on the
-   * way up is gone.
+   * member whose home it is. Empty for the dataset itself and for a file in the dataset's root; none when the inode is
+   * not in the dataset.
    */
-  std::string topDir(Ndb* connection, const INodeRow& inode, Int64 datasetId) {
+  boost::optional<std::string> topDir(Ndb* connection, const INodeRow& inode, Int64 datasetId) {
     if (inode.mId == datasetId) {
-      return "";
+      return std::string();
     }
     if (inode.mParentId == datasetId) {
-      return inode.mIsDir ? inode.mName : "";
+      return inode.mIsDir ? inode.mName : std::string();
     }
-    boost::optional<std::string> known = mTopDirs.get(inode.mParentId);
-    if (known) {
-      return *known;
-    }
-    Uint64 moves = mTopDirs.moves();
-    std::string top;
+    Uint64 changes = mTopDirs.changes();
+    std::vector<Int64> wayUp;
+    boost::optional<std::string> top;
     Int64 id = inode.mParentId;
     // HopsFS's own path depth limit; a longer way up means a broken chain.
-    for (int depth = 0; depth < 1000; depth++) {
-      INodeRow dir = getByInodeId(connection, id);
-      if (dir.mId != id) {
+    while (wayUp.size() < 1000) {
+      top = mTopDirs.get(id, datasetId);
+      if (top) {
         break;
       }
+      INodeRow dir = getByInodeId(connection, id);
+      if (dir.mId != id) {
+        return boost::none;
+      }
+      wayUp.push_back(id);
       if (dir.mParentId == datasetId) {
         top = dir.mName;
         break;
       }
       id = dir.mParentId;
     }
-    mTopDirs.put(inode.mParentId, top, moves);
+    if (top) {
+      mTopDirs.put(wayUp, datasetId, *top, changes);
+    }
     return top;
-  }
-
-  void directoryMoved() {
-    mTopDirs.directoryMoved();
   }
 
   INodeRow withOwner(Ndb* connection, INodeRow row) {
@@ -416,8 +438,8 @@ public:
       FsMutationRow fsrow = mutationsByInode[row.mId];
       row.mLogicalTime = fsrow.mLogicalTime;
       row.mOperation = fsrow.mOperation;
-      row.mUserName = mUsersTable.getFromCache(row.mUserId);
-      row.mGroupName = mGroupsTable.getFromCache(row.mGroupId);
+      row.mUserName = mUsersTable.get(connection, row.mUserId).mName;
+      row.mGroupName = mGroupsTable.get(connection, row.mGroupId).mName;
       result[row.mId] = row;
     }
     return result;

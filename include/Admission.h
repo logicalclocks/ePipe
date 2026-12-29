@@ -46,9 +46,9 @@ public:
     return true;
   }
 
-  bool isAdmitted(const std::string& key) {
+  boost::unordered_set<std::string> keys() {
     boost::lock_guard<boost::mutex> guard(mLock);
-    return mAdmitted.find(key) != mAdmitted.end();
+    return mAdmitted;
   }
 
   void release(const std::string& key) {

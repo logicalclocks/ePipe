@@ -97,14 +97,6 @@ public:
     return row;
   }
 
-  std::string getFromCache(int id) {
-    boost::optional<GroupRow> group_ptr = GroupsCache::getInstance().get(id);
-    if (group_ptr) {
-      return group_ptr.get().mName;
-    }
-    return DONT_EXIST_STR();
-  }
-
 };
 #endif /* GROUPTABLE_H */
 

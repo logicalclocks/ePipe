@@ -37,7 +37,7 @@ public:
           const int poll_maxTimeToWait, const HttpClientConfig elastic_client_config, const bool hopsworks,
           const std::string elastic_search_index,
           const int elastic_batch_size, const int elastic_issue_time,
-          const int lru_cap, const bool recovery, const bool stats,
+          const int lru_cap, const bool stats,
           Barrier barrier, const bool reindex, const std::string metricsServer,
           const int elastic_concurrency, const int max_pending_events, const int eventbuffer_max_mb);
   void start();
@@ -54,7 +54,6 @@ private:
   const int mElasticBatchsize;
   const int mElasticIssueTime;
   const int mLRUCap;
-  const bool mRecovery;
   const bool mStats;
   const Barrier mBarrier;
   const bool mReindex;

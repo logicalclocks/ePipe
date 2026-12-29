@@ -332,7 +332,7 @@ TableRow DBTable<TableRow>::doRead(Ndb* connection, AnyMap& any) {
   executeTransaction(mCurrentTransaction, NdbTransaction::Commit);
   // A missing row leaves the transaction committed and the operation with error 626, whose
   // values are undefined: a default row stands in for it.
-  TableRow row = mCurrentOperation->getNdbError().code == 626 ? TableRow() : getRow(mCurrentRow);
+  TableRow row = found(mCurrentOperation) ? getRow(mCurrentRow) : TableRow();
   close();
   return row;
 }
@@ -376,7 +376,9 @@ std::vector<TableRow> DBTable<TableRow>::doReadByUniqueIndex(Ndb* connection, st
   mCurrentRow = getColumnValues(mCurrentOperation);
   std::vector<TableRow> results;
   if (mCurrentTransaction->execute(NdbTransaction::Commit) == 0) {
-    results.push_back(getRow(mCurrentRow));
+    if (found(operation)) {
+      results.push_back(getRow(mCurrentRow));
+    }
   } else if (mCurrentTransaction->getNdbError().code != 626) {
     ndbFail(mCurrentTransaction->getNdbError());
   }
@@ -434,19 +436,19 @@ std::vector<TableRow> DBTable<TableRow>::doRead(Ndb* connection, AnyVec& pks){
   TransactionGuard guard(this);
   start(connection);
   LOG_DEBUG(getName() << " -- doRead : " << pks.size() << " rows");
-  std::vector<std::unique_ptr<NdbRecAttr*[]>> rows;
+  std::vector<std::pair<NdbOperation*, std::unique_ptr<NdbRecAttr*[]>>> rows;
   for(AnyVec::iterator it=pks.begin(); it != pks.end(); ++it){
     AnyMap pk = *it;
     NdbOperation* op = getNdbOperation(mCurrentTransaction, mTable);
     op->readTuple(NdbOperation::LM_CommittedRead);
     applyConditionOnOperation(op, pk);
-    rows.emplace_back(getColumnValues(op));
+    rows.emplace_back(op, std::unique_ptr<NdbRecAttr*[]>(getColumnValues(op)));
   }
   executeTransaction(mCurrentTransaction, NdbTransaction::Commit);
   
   std::vector<TableRow> results;
-  for(auto& values : rows){
-    results.push_back(getRow(values.get()));
+  for (auto& read : rows) {
+    results.push_back(found(read.first) ? getRow(read.second.get()) : TableRow());
   }
   close();
   return results;

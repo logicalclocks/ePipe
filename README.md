@@ -43,7 +43,7 @@ Delivery
 
 | When | Why |
 |------|-----|
-| at start, with `recovery = true` | rows written while ePipe was down |
+| at start | rows written while ePipe was down |
 | RonDB reports an epoch as inconsistent, or a data node failed | events may be lost |
 | ePipe's event buffer passes `eventbuffer_max_mb` | RonDB drops events; ePipe subscribes again on a new event buffer |
 | RonDB failed as a whole | ePipe waits, reconnects and subscribes again, unless RonDB was initially restarted (see below) |
@@ -53,9 +53,11 @@ The hand-over between the table and events is cut at a global checkpoint (GCI): 
 
 `elastic_concurrency` bulk requests are in flight at once. A document's events always take the same request lane, so its requests go one after another.
 
-While RonDB is unavailable, reads, log deletions and subscriptions wait and retry; while OpenSearch is, or answers 401, 403, 429 or 5xx, bulk requests do. A document that OpenSearch rejects for what it holds, such as an xattr whose value does not fit the type another file gave that field, is logged, counted in `epipe_fs_rejected_documents_total` and left out of the index.
+While RonDB is unavailable, reads, log deletions and subscriptions wait and retry; while OpenSearch is, or answers 401, 403, 429 or 5xx, or the index is closed, or something in between answers 400, bulk requests do. A document that OpenSearch rejects for what it holds, such as an xattr whose value does not fit the type another file gave that field, is logged, counted in `epipe_fs_rejected_documents_total` and left out of the index.
 
-HopsFS logs the rename of a directory within a dataset for the directory alone. ePipe then indexes all below it again, and deletes the log row of the rename when it is done.
+HopsFS logs the rename of a directory within a dataset for the directory alone. ePipe then indexes all below it again, and deletes the log row of the rename once OpenSearch has the directory and all below it.
+
+A document is written from what RonDB holds when the row is read, whatever the row says: a file renamed since is written under its new name, and one that has left the dataset since is left to the rows HopsFS logged for that.
 
 | Setting | Default | |
 |---------|---------|--|
@@ -68,7 +70,7 @@ HopsFS logs the rename of a directory within a dataset for the directory alone. 
 The index and the file system
 =============================
 
-The `_meta` of the `projects` index mapping records the HopsFS file system the index was built from, `epipe.hopsfs_block_pool`: the block pool id HopsFS created when it was formatted, which it keeps in `hdfs_variables`. The id stays with HopsFS's metadata through upgrades, backups and restores; a new file system has a new one. It also records `epipe.documents`, the version of the documents ePipe writes, now 4. They carry the nested `tags` since 4; since 3 inode documents carry `modification_time` (epoch ms), `extension` (lower case, empty for a directory or a name without one), `is_dir`, `name.sort` for sorting by name, and `top_dir`, the name of the directory right below the dataset that holds the file (empty for a file in the dataset's root). In a project's Users dataset `top_dir` names the member whose home folder holds the file, which is what Hopsworks search restricts on. At start, before it follows the logs, ePipe compares them:
+The `_meta` of the `projects` index mapping records the HopsFS file system the index was built from, `epipe.hopsfs_block_pool`: the block pool id HopsFS created when it was formatted, which it keeps in `hdfs_variables`. The id stays with HopsFS's metadata through upgrades, backups and restores; a new file system has a new one. It also records `epipe.documents`, the version of the documents ePipe writes, now 5. Since 5 `dataset_id` is the inode id of the dataset's directory in every document, the dataset's own included, and `xattr` holds only xattrs of HopsFS's user namespace; since 4 documents carry the nested `tags`; since 3 inode documents carry `modification_time` (epoch ms), `extension` (lower case, empty for a directory or a name without one), `is_dir`, `name.sort` for sorting by name, and `top_dir`, the name of the directory right below the dataset that holds the file (empty for a file in the dataset's root). In a project's Users dataset `top_dir` names the member whose home folder holds the file, which is what Hopsworks search restricts on. At start, before it follows the logs, ePipe compares them:
 
 | RonDB holds | The index was built from | ePipe |
 |-------------|--------------------------|-------|
@@ -83,7 +85,7 @@ A rebuild deletes the index, creates it again from its template and the fields e
 
 An initial restart of RonDB loses its data, and with it the events ePipe defined. A cluster failure otherwise keeps them, so when ePipe subscribes again after one and finds its event gone, it exits. Then either:
 
-* restore RonDB from a backup. The file system comes back with it, and ePipe carries on when it starts again, including with the log rows the backup held. Documents of changes made after the backup stay in the index until a rebuild.
+* restore RonDB from a backup. The file system comes back with it, and ePipe carries on when it starts again, including with the log rows the backup held. The index then differs from RonDB by the changes made after the backup, until it is rebuilt: delete the `projects` index and restart ePipe.
 * or start ePipe with `reindex = true` (`EPIPE_REINDEX=true`; `epipe.config.reindex` in the Hopsworks Helm chart) to rebuild the index from what RonDB holds.
 
 On the index, ePipe's OpenSearch user needs `write` and `create_index` for documents and the `_meta`, `indices:admin/mappings/get` to read the `_meta`, and `indices:admin/delete` to rebuild it.

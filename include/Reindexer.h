@@ -21,6 +21,8 @@
 #define REINDEXER_H
 #include "ProjectsElasticSearch.h"
 #include "tables/INodeTable.h"
+#include "tables/XAttrTable.h"
+#include <stack>
 
 // Writes a document for every project, indexed dataset and file in it into an empty index.
 class Reindexer {
@@ -32,13 +34,14 @@ public:
 
   void run();
 private:
-  int copyFiles(INodeTable& inodesTable, Int64 datasetInodeId, int projectId, ULSet& inodesWithXAttrs);
-  void copyXAttrs(const ULSet& inodesWithXAttrs, const ULSet& datasetInodeIds);
+  int copyFiles(INodeTable& inodesTable, Int64 datasetInodeId, int projectId);
+  void copyXAttrs(const INodeRow& inode);
   Ndb* mHopsConnection;
   Ndb* mHopsworksConnection;
   ProjectsElasticSearch* mElasticSearch;
   std::string mSearchIndex;
   int mLRUCap;
+  XAttrTable mXAttrTable;
 };
 
 #endif /* REINDEXER_H */

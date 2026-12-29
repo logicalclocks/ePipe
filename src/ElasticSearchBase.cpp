@@ -21,6 +21,7 @@
 #include "Admission.h"
 
 std::atomic<bool> ElasticSearchBase::sRebuilding(false);
+std::atomic<bool> ElasticSearchBase::sFollowingLogs(false);
 
 ElasticSearchBase::ElasticSearchBase(const HttpClientConfig
 elastic_client_config, int time_to_wait_before_inserting, int bulk_size, int lanes,
@@ -47,10 +48,12 @@ static std::string text(const rapidjson::Value& object, const char* member) {
 BulkResult ElasticSearchBase::parseResponse(unsigned int code, const std::string& response) {
   LOG_DEBUG("ES Response: \n" << response);
   const std::string shown = std::to_string(code) + " " + response.substr(0, 1000);
-  if (code == 400 || code == 413) {
+  rapidjson::Document d;
+  // A 400 without OpenSearch's own error comes from something in between, which would refuse any request.
+  if (code == 413 || (code == 400 && !d.Parse(response.c_str()).HasParseError() && d.IsObject() && d.HasMember("error")
+      && !text(d["error"], "type").empty())) {
     return {BulkResult::REFUSED, shown, {}};
   }
-  rapidjson::Document d;
   // Anything else than the answer to a bulk request comes from a server that is not ready, or from a proxy.
   if (code != 200 || d.Parse(response.c_str()).HasParseError() || !d.IsObject() || !d.HasMember("errors")
       || !d["errors"].IsBool()) {
@@ -80,7 +83,8 @@ BulkResult ElasticSearchBase::parseResponse(unsigned int code, const std::string
       // Every document would be lost, not this one.
       LOG_FATAL("The index lacks a field ePipe writes, delete it for ePipe to rebuild it: " << message);
     }
-    if (status == 400 || (status == 404 && type != "index_not_found_exception")) {
+    // A closed index refuses every document until it is opened again, as while a snapshot is restored.
+    if ((status == 400 && type != "index_closed_exception") || (status == 404 && type != "index_not_found_exception")) {
       result.mRejected.push_back(message);
     } else {
       result.mOutcome = BulkResult::RETRY;
@@ -106,6 +110,7 @@ std::string ElasticSearchBase::getMetrics(){
   }
   out << "epipe_fs_rejected_documents_total " << mRejectedDocuments << std::endl;
   out << "epipe_fs_rebuilding " << (sRebuilding ? 1 : 0) << std::endl;
+  out << "epipe_fs_following_logs " << (sFollowingLogs ? 1 : 0) << std::endl;
   boost::lock_guard<boost::mutex> guard(mCountersLock);
   out << mCounters->getMetrics(mCurrentQueueSize, failing, failedSince);
   return out.str();

@@ -94,7 +94,8 @@ private:
   static constexpr const char* DOCUMENTS = "documents";
   // Raised when the documents gain or change a field, so that an index built before is rebuilt.
   // 2: modification_time, extension, is_dir and name.sort. 3: top_dir. 4: tags.
-  static constexpr int DOCUMENTS_VERSION = 4;
+  // 5: dataset_id is the inode id in a dataset's document too, and xattr holds user xattrs only.
+  static constexpr int DOCUMENTS_VERSION = 5;
   // Sent when ePipe creates the index. The projects index template of the olk chart says the same, but ePipe can
   // start before an install creates it or an upgrade replaces it.
   static constexpr const char* CREATE_BODY = R"({

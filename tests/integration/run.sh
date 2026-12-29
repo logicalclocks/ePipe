@@ -56,7 +56,6 @@ write_ini() {
     echo "database = hops"
     echo "meta_database = hopsworks"
     echo "poll_maxTimeToWait = 1000"
-    echo "recovery = true"
     echo "log_level = 1"
     printf '%s\n' "$@" | grep -q '^log_dir' || echo "log_dir = $WORK/logs/$name"
     printf '%s\n' "$@" | grep -q '^elastic_addr' || echo "elastic_addr = 127.0.0.1:$STUB_PORT"
@@ -258,7 +257,7 @@ echo "== Scenario fs: hdfs_metadata_log and ops_log"
 # and an EPIPE_ variable of the kind Kubernetes sets for a Service, which ePipe must ignore.
 export EPIPE_PASSWORD=s3cret EPIPE_METRICS_SERVICE_HOST=10.0.0.1
 # Already current, so the log tests see only what the logs make ePipe write.
-set_meta "{\"epipe\": {\"hopsfs_block_pool\": \"$BP1\", \"documents\": 4}}"
+set_meta "{\"epipe\": {\"hopsfs_block_pool\": \"$BP1\", \"documents\": 5}}"
 start_epipe fs "hopsworks = true" "fs_mutations_tu = 500" "fs_mutations_tu = 5" "fs_mutations_tu = 2" \
   "elastic_addr = localhost:$STUB_PORT" "username = epipe" "log_dir =" "hivecleaner = false"
 unset EPIPE_PASSWORD EPIPE_METRICS_SERVICE_HOST
@@ -342,13 +341,13 @@ echo "== Scenario upgrade: an index built by the previous ePipe, then an unmarke
 set_meta "{\"epipe\": {\"hopsfs_block_pool\": \"$BP2\"}}"
 : > "$WORK/index.jsonl"
 start_epipe upgrade "hopsworks = true" "fs_mutations_tu = 500" "fs_mutations_tu = 5" "fs_mutations_tu = 2"
-for _ in $(seq 1 60); do [ "$(documents)" = 4 ] && break; sleep 1; done
+for _ in $(seq 1 60); do [ "$(documents)" = 5 ] && break; sleep 1; done
 sleep 1
 stop_epipe
 expect_log upgrade "Rebuilding index projects from HopsFS block pool $BP2: its documents are from another version of ePipe" \
   "an index with documents of the previous version rebuilt without reindex = true"
-if [ "$(index_ops)" = "DELETE /projects PUT /projects PUT /projects/_mapping" ] && [ "$(documents)" = 4 ]; then
-  echo "PASS the index emptied, rebuilt and marked with documents 4"
+if [ "$(index_ops)" = "DELETE /projects PUT /projects PUT /projects/_mapping" ] && [ "$(documents)" = 5 ]; then
+  echo "PASS the index emptied, rebuilt and marked with documents 5"
 else
   echo "FAIL index operations: $(cat "$WORK/index.jsonl"), documents '$(documents)'"; FAILED=1
 fi
@@ -434,12 +433,46 @@ sleep 1
 stop_epipe
 python3 -I "$HERE/check.py" tags-live "$WORK/bulk.jsonl" || FAILED=1
 
-echo "== Scenario faults: requests OpenSearch turns down"
-start_epipe faults "hopsworks = true" "fs_mutations_tu = 500" "fs_mutations_tu = 50" "fs_mutations_tu = 2" \
-  "elastic_concurrency = 1" "elastic_batch = 1000000" "stats = true" "metricsServer = 127.0.0.1:$METRICS_PORT"
+echo "== Scenario moves: rows whose file has moved since they were written"
 insert_log() {
   echo "INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name) VALUES $1;"
 }
+sql hops -e "
+INSERT INTO hdfs_inodes (partition_id, parent_id, name, id, user_id, group_id, size, quota_enabled, is_dir, under_construction, logical_time, meta_enabled, num_user_xattrs, num_sys_xattrs)
+VALUES (4, 4, 'held-dir', 70, 2, 2, 0, 0, 1, 0, 2, 0, 0, 0), (4, 4, 'now.csv', 71, 2, 2, 1, 0, 0, 0, 2, 0, 1, 1),
+       (50, 50, 'moved.csv', 72, 2, 2, 1, 0, 0, 0, 2, 0, 0, 0), (4, 4, 'alice', 73, 2, 2, 0, 0, 1, 0, 1, 0, 0, 0),
+       (73, 73, 'sub', 74, 2, 2, 0, 0, 1, 0, 1, 0, 0, 0), (74, 74, 'a.txt', 75, 2, 2, 1, 0, 0, 0, 1, 0, 0, 0),
+       (4, 4, 'bob', 76, 2, 2, 0, 0, 1, 0, 1, 0, 0, 0);
+INSERT INTO hdfs_xattrs (inode_id, namespace, name, value, num_parts, \`index\`) VALUES (71, 0, 'note', '{\"a\":1}', 1, 0), (71, 1, 'internal', '{\"b\":2}', 1, 0);"
+start_epipe moves "hopsworks = true" "fs_mutations_tu = 500" "fs_mutations_tu = 5" "fs_mutations_tu = 2"
+sql hops -e "$(insert_log "(4, 71, 1, 4, 4, 'before.csv', 0, 4, 4, 'before.csv'), (4, 71, 2, 1, 1, 'internal', 10, 4, 4, 'before.csv'), (4, 72, 1, 50, 50, 'moved.csv', 0, 50, 50, 'moved.csv'), (4, 75, 1, 74, 74, 'a.txt', 0, 74, 74, 'a.txt')")"
+wait_for "select count(*) from hops.hdfs_metadata_log" 0 "rows of files that moved since consumed"
+# As HopsFS logs a move to a folder with metadata off, and one back.
+sql hops -e "$(insert_log "(4, 74, 2, 73, 73, 'sub', 1, 73, 73, 'sub'), (4, 75, 2, 74, 74, 'a.txt', 1, 74, 74, 'a.txt')")"
+wait_for "select count(*) from hops.hdfs_metadata_log" 0 "a folder that left the dataset consumed"
+sql hops -e "UPDATE hdfs_inodes SET partition_id = 76, parent_id = 76 WHERE id = 74;
+$(insert_log "(4, 74, 3, 76, 76, 'sub', 0, 76, 76, 'sub'), (4, 75, 3, 74, 74, 'a.txt', 0, 74, 74, 'a.txt')")"
+wait_for "select count(*) from hops.hdfs_metadata_log" 0 "its return consumed"
+sleep 1
+cp "$WORK/bulk.jsonl" "$WORK/bulk-moves.jsonl"
+python3 -I "$HERE/check.py" moves "$WORK/bulk-moves.jsonl" || FAILED=1
+# An empty directory, so nothing below it keeps the walk busy.
+touch "$WORK/hold"
+sql hops -e "$(insert_log "(4, 70, 2, 4, 4, 'held-dir', 3, 4, 4, 'held-dir')")"
+for _ in $(seq 1 30); do grep -q held-dir "$WORK/bulk.jsonl" && break; sleep 1; done
+sleep 3
+wait_for "select count(*) from hops.hdfs_metadata_log" 1 "the log row of a directory's rename kept until OpenSearch has the directory"
+kill -9 "$EPIPE_PID"; wait "$EPIPE_PID" 2>/dev/null || true; EPIPE_PID=""
+rm "$WORK/hold"
+start_epipe held "hopsworks = true" "fs_mutations_tu = 500" "fs_mutations_tu = 5" "fs_mutations_tu = 2" "lru_cap = 1"
+wait_for "select count(*) from hops.hdfs_metadata_log" 0 "the rename read again after ePipe was killed"
+sleep 1
+stop_epipe
+python3 -I "$HERE/check.py" held "$WORK/bulk.jsonl" || FAILED=1
+
+echo "== Scenario faults: requests OpenSearch turns down"
+start_epipe faults "hopsworks = true" "fs_mutations_tu = 500" "fs_mutations_tu = 50" "fs_mutations_tu = 2" \
+  "elastic_concurrency = 1" "elastic_batch = 1000000" "stats = true" "metricsServer = 127.0.0.1:$METRICS_PORT"
 sql hops -e "
 INSERT INTO hdfs_inodes (partition_id, parent_id, name, id, user_id, group_id, size, quota_enabled, is_dir, under_construction, logical_time, meta_enabled)
 VALUES (4, 4, 'reject.csv', 2001, 2, 2, 1, 0, 0, 0, 1, 0), (4, 4, 'busy.csv', 2002, 2, 2, 1, 0, 0, 0, 1, 0),

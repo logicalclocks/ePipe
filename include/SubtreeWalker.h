@@ -24,12 +24,13 @@
 #include "ConcurrentQueue.h"
 #include "tables/INodeTable.h"
 #include <functional>
+#include <stack>
 
 /*
  * Indexes again the files HopsFS holds under a directory, for changes that it logs no event per file for. The files
- * go through the pipeline of the log's own events, as Adds without a log row: the readers read each file as it then
- * is, and its request lane keeps its place among the file's other events, so a walk never brings back a file that was
- * deleted or renamed while it ran.
+ * go through the pipeline of the log's own events, as Adds without a log row: the readers write each file as it then
+ * is, or nothing when it has left the dataset, and its request lane keeps its place among the file's other events. So a
+ * walk neither brings back a file that was deleted while it ran nor undoes the move of one.
  */
 class SubtreeWalker {
 public:
@@ -42,21 +43,24 @@ public:
     mThread = boost::thread(&SubtreeWalker::run, this);
   }
 
-  // Walks a directory that moved within its dataset, on the walker's thread, and then deletes the log row of the
-  // move: an ePipe that stops during the walk reads the row again.
-  void directoryMoved(Int64 directoryId, Int64 datasetId, const LogHandler* logRow) {
-    mMoves.push(Move{directoryId, datasetId, logRow});
+  // Walks a directory that moved within its dataset, on the walker's thread, and deletes the log row of the move once
+  // OpenSearch has all of it and progress, which counts the directory itself, is done: an ePipe that stops before that
+  // reads the row again.
+  void directoryMoved(Int64 directoryId, Int64 datasetId, const LogHandler* logRow,
+      boost::shared_ptr<WalkProgress> progress) {
+    mMoves.push(Move{directoryId, datasetId, logRow, progress});
   }
 
   // Indexes what is in the directory and returns how many files and directories that is, once OpenSearch has them.
-  int walk(Ndb* connection, INodeTable& inodes, Int64 directoryId, Int64 datasetId) {
-    boost::shared_ptr<WalkProgress> progress = boost::make_shared<WalkProgress>();
-    std::queue<Int64> directories;
+  int walk(Ndb* connection, INodeTable& inodes, Int64 directoryId, Int64 datasetId,
+      boost::shared_ptr<WalkProgress> progress = boost::make_shared<WalkProgress>()) {
+    // Depth first, which holds far fewer directories at once than level by level.
+    std::stack<Int64> directories;
     directories.push(directoryId);
     Fmq* batch = new Fmq();
     int found = 0;
     while (!directories.empty()) {
-      Int64 directory = directories.front();
+      Int64 directory = directories.top();
       directories.pop();
       INodeVec children;
       // The partition id is the parent id for all files and directories under a project.
@@ -96,6 +100,7 @@ private:
     Int64 mDirectoryId;
     Int64 mDatasetId;
     const LogHandler* mLogRow;
+    boost::shared_ptr<WalkProgress> mProgress;
   };
 
   Ndb* mConnection;
@@ -137,7 +142,7 @@ private:
       Move move;
       mMoves.wait_and_pop(move);
       ptime start = Utils::getCurrentTime();
-      int found = walk(mConnection, inodes, move.mDirectoryId, move.mDatasetId);
+      int found = walk(mConnection, inodes, move.mDirectoryId, move.mDatasetId, move.mProgress);
       LOG_INFO("Directory " << move.mDirectoryId << " moved in dataset " << move.mDatasetId << ": indexed the " << found
                << " files/directories in it again in "
                << Utils::getTimeDiffInMilliseconds(start, Utils::getCurrentTime()) << " msec");

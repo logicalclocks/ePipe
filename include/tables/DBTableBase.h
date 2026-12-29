@@ -232,6 +232,16 @@ protected:
     }
   }
 
+  // Whether a committed read found its row. Such a read can fail while its transaction succeeds, and its values are
+  // undefined then.
+  bool found(const NdbOperation* read) {
+    const NdbError& error = read->getNdbError();
+    if (error.code != 0 && error.code != 626) {
+      ndbFail(error);
+    }
+    return error.code == 0;
+  }
+
   std::string get_ndb_varchar(std::string str, NdbDictionary::Column::ArrayType array_type) {
     std::stringstream data;
     int len = str.length();

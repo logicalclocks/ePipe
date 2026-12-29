@@ -45,7 +45,7 @@ def fs(ops):
                "every request authenticated with the password from EPIPE_PASSWORD"),
         expect(any(i == 3 and d.get("doc_type") == "proj" and d.get("name") == "demo" and d.get("description") == ""
                    for a, i, d in ops if d), "project doc from ops_log, NULL description as empty string"),
-        expect(any(i == 4 and d.get("doc_type") == "ds" and d.get("dataset_id") == 1001
+        expect(any(i == 4 and d.get("doc_type") == "ds" and d.get("dataset_id") == 4
                    for a, i, d in ops if d), "dataset doc from ops_log"),
         expect(inode_doc(ops, 6, name="data.csv", project_id=119, dataset_id=4, user="demo__meb10000"),
                "log row written before startup indexed by recovery"),
@@ -122,7 +122,8 @@ def faults(ops):
     scripts = [d["script"] for a, i, d in ops if a == "update" and i == 2005 and "script" in d]
     texts = [d["xattr"]["blob"] for a, i, d in ops if a == "update" and i == 2005 and "blob" in d.get("xattr", {})]
     return all([
-        expect(sum(i == 2002 for a, i, d in ops) >= 4, "a request OpenSearch was too busy for sent until it took it"),
+        expect(sum(i == 2002 for a, i, d in ops) >= 6,
+               "a request turned down with 429, 503, a proxy's 400 or a closed index sent until OpenSearch took it"),
         expect(actions(ops, 2003)[-1] == "update" and actions(ops, 2004)[-1] == "update",
                "a request too large for OpenSearch sent in parts"),
         expect(inode_doc(ops, 2006, name="after.csv"), "indexing goes on after a rejected document"),
@@ -154,6 +155,22 @@ def tags_live(ops):
         {"schema": "owner", "schema_id": 6, "value": '"ana"'}],
         "a tag added keeps its siblings, and a removed per-schema tag leaves the legacy entry as HopsFS holds it: %s"
         % last_tags(ops, 61))
+
+
+def moves(ops):
+    xattr_names = {k for a, i, d in ops if i == 71 and d and "xattr" in d for k in d["xattr"]}
+    return all([
+        expect(set(actions(ops, 71)) == {"update"} and last_doc(ops, 71).get("name") == "now.csv",
+               "a row with the old name of a renamed file writes the file as it is, and never deletes it"),
+        expect(actions(ops, 72) == [], "a row of a file that has left the dataset writes nothing"),
+        expect(inode_doc(ops, 75, top_dir="alice") and last_doc(ops, 75).get("top_dir") == "bob",
+               "a file whose folder left the dataset and came back elsewhere gets its new top directory"),
+        expect(xattr_names == {"note"}, "only xattrs of the user namespace indexed: %s" % sorted(xattr_names)),
+    ])
+
+
+def held(ops):
+    return expect(last_doc(ops, 70).get("name") == "held-dir", "the directory indexed under its new name")
 
 
 def fallback(ops):
@@ -191,5 +208,5 @@ def initial(ops):
 
 
 ops = operations(sys.argv[2])
-sys.exit(0 if {"fs": fs, "reindex": reindex, "upgrade": upgrade, "added": added, "moved": moved, "faults": faults, "tags-walk": tags_walk, "tags-live": tags_live, "fallback": fallback, "backlog": backlog, "lost": lost,
+sys.exit(0 if {"fs": fs, "reindex": reindex, "upgrade": upgrade, "added": added, "moved": moved, "faults": faults, "tags-walk": tags_walk, "tags-live": tags_live, "moves": moves, "held": held, "fallback": fallback, "backlog": backlog, "lost": lost,
                "restart": restart, "initial": initial}[sys.argv[1]](ops) else 1)

@@ -36,37 +36,36 @@ public:
           mProjects(lru_cap, prefix), mProjectDatasets(lru_cap, prefix), mDatasets(lru_cap, prefix) {
   }
 
-  // Caches the dataset's project and returns whether ePipe indexes the dataset: true only for a
+  // The dataset's project when ePipe indexes the dataset: only for a
   // dataset directly under /Projects/<project> that DatasetRow::isIndexed accepts.
-  bool loadDatasetFromInode(Int64 datasetInodeId, Ndb* hopsConnection, INodeTable& inodesTable, Ndb* hopsworksConnection,
+  boost::optional<int> loadDatasetFromInode(Int64 datasetInodeId, Ndb* hopsConnection, INodeTable& inodesTable, Ndb* hopsworksConnection,
                             ProjectTable& projectTable, DatasetTable& datasetTable, INodeRow projectsInode) {
     Guard guard(mLock);
     LOG_DEBUG("handling mutation - cache load - dataset inode");
     INodeRow datasetInode = loadDatasetInode(datasetInodeId, hopsConnection, inodesTable);
     if(datasetInode.mId != datasetInodeId) {
-      return false;
+      return boost::none;
     }
     LOG_DEBUG("handling mutation - cache load - project inode");
     Int64 projectInodeId = loadProjectInode(datasetInode, hopsConnection, inodesTable, projectsInode);
     if (projectInodeId == DONT_EXIST_INT64()) {
-      return false;
+      return boost::none;
     }
     if (projectInodeId != datasetInode.mParentId) {
-      return false;
+      return boost::none;
     }
     INodeRow projectInode = mProjectInodes.get(projectInodeId).get();
-    mDatasetProjectInode.put(datasetInode.mId, projectInode.mId);
     LOG_DEBUG("handling mutation - cache load - project");
     ProjectRow project = loadProjectFromName(projectInode.mName, hopsworksConnection, projectTable);
     if (project.mProjectName != projectInode.mName) {
-      return false;
+      return boost::none;
     }
     LOG_DEBUG("handling mutation - cache load - dataset");
     DatasetRow dataset = loadDataset(datasetInode.mName, project.mId, hopsworksConnection, datasetTable);
     if (dataset.mDatasetName != datasetInode.mName) {
-      return false;
+      return boost::none;
     }
-    return dataset.isIndexed(project.mProjectName);
+    return dataset.isIndexed(project.mProjectName) ? boost::optional<int>(project.mId) : boost::none;
   }
 
   // Reads the dataset again, as after a change of it.
@@ -103,42 +102,6 @@ public:
     }
   }
 
-  std::string getProjectName(Int64 datasetInodeId) {
-    Guard guard(mLock);
-    boost::optional<Int64> projectInodeIdOpt = mDatasetProjectInode.get(datasetInodeId);
-    if(projectInodeIdOpt) {
-      boost::optional<INodeRow> projectInodeOpt = mProjectInodes.get(projectInodeIdOpt.get());
-      if(projectInodeOpt) {
-        return projectInodeOpt.get().mName;
-      }
-    }
-    return DONT_EXIST_STR();
-  }
-
-  int getProjectId(Int64 datasetInodeId) {
-    Guard guard(mLock);
-    boost::optional<Int64> projectInodeIdOpt = mDatasetProjectInode.get(datasetInodeId);
-    if(projectInodeIdOpt) {
-      boost::optional<INodeRow> projectInodeOpt = mProjectInodes.get(projectInodeIdOpt.get());
-      if(projectInodeOpt) {
-        boost::optional<int> projectOpt = mProjectNames.get(projectInodeOpt.get().mName);
-        if(projectOpt) {
-          return projectOpt.get();
-        }
-      }
-    }
-    return DONT_EXIST_INT();
-  }
-
-  std::string getDatasetName(Int64 datasetInodeId) {
-    Guard guard(mLock);
-    boost::optional<INodeRow> datasetInodeOpt = mDatasetInodes.get(datasetInodeId);
-    if(datasetInodeOpt) {
-      return datasetInodeOpt.get().mName;
-    }
-    return DONT_EXIST_STR();
-  }
-
   void removeDatasetByInodeId(Int64 datasetInodeId) {
     Guard guard(mLock);
     boost::optional<INodeRow> datasetInodeOpt = mDatasetInodes.get(datasetInodeId);
@@ -165,7 +128,6 @@ private:
   boost::recursive_mutex mLock;
 
   Cache<Int64, INodeRow> mDatasetInodes;
-  Cache<Int64, Int64> mDatasetProjectInode;
   Cache<Int64, INodeRow> mProjectInodes;
   Cache<std::string, int> mProjectNames;
   Cache<int, ProjectRow> mProjects;
@@ -220,35 +182,25 @@ private:
 
   DatasetRow loadDataset(std::string name, int projectId, Ndb* hopsworksConnection, DatasetTable& datasetTable) {
     boost::optional<boost::shared_ptr<PCKMap>> opt = mProjectDatasets.get(projectId);
-    DatasetRow dataset;
-    boost::shared_ptr<PCKMap> projectDatasets;
-    if(opt) {
-      projectDatasets = opt.get();
-    } else {
-      projectDatasets = boost::make_shared<PCKMap>();
+    boost::shared_ptr<PCKMap> projectDatasets = opt ? opt.get() : boost::make_shared<PCKMap>();
+    if (!opt) {
       mProjectDatasets.put(projectId, projectDatasets);
     }
-    if(projectDatasets->find(name) == projectDatasets->end()) {
-      dataset = datasetTable.get(hopsworksConnection, name, projectId);
-      if(dataset.mDatasetName == name) {
-        std::pair<std::string, int> newDatasetLink(name, dataset.mId);
-        projectDatasets->insert(newDatasetLink);
+    auto link = projectDatasets->find(name);
+    if (link != projectDatasets->end()) {
+      boost::optional<DatasetRow> cached = mDatasets.get(link->second);
+      DatasetRow dataset = cached ? cached.get() : datasetTable.get(hopsworksConnection, link->second);
+      if (dataset.mId == link->second && dataset.mDatasetName == name && dataset.mProjectId == projectId) {
         mDatasets.put(dataset.mId, dataset);
+        return dataset;
       }
-    } else {
-      int datasetId = projectDatasets->at(name);
-      boost::optional<DatasetRow> datasetOpt = mDatasets.get(datasetId);
-      if(datasetOpt) {
-        dataset = datasetOpt.get();
-      } else {
-        dataset = datasetTable.get(hopsworksConnection, datasetId);
-        if (dataset.mId == datasetId) {
-          std::pair<std::string, int> newDatasetLink(name, dataset.mId);
-          projectDatasets->erase(name);
-          projectDatasets->insert(newDatasetLink);
-          mDatasets.put(dataset.mId, dataset);
-        }
-      }
+      // Deleted, and perhaps created again with another id.
+      projectDatasets->erase(link);
+    }
+    DatasetRow dataset = datasetTable.get(hopsworksConnection, name, projectId);
+    if (dataset.mDatasetName == name) {
+      (*projectDatasets)[name] = dataset.mId;
+      mDatasets.put(dataset.mId, dataset);
     }
     return dataset;
   }

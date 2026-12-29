@@ -93,7 +93,7 @@ struct DatasetRow {
     docWriter.String(DOC_TYPE_DATASET);
 
     docWriter.String("dataset_id");
-    docWriter.Int64(mId);
+    docWriter.Int64(inodeId);
 
     docWriter.String("project_id");
     docWriter.Int(mProjectId);

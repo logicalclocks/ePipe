@@ -36,8 +36,6 @@ struct CatchUpConf {
   // Its own Ndb: the tailer thread polls events on the other one.
   Ndb* mScanNdb;
   Admission* mAdmission;
-  // Read the rows logged while ePipe was down before following events.
-  bool mAtStart;
   // Events a catch-up holds back while it reads the log; past that it reads the log again.
   size_t mBufferCap;
   // A new Ndb for the tailer's events. After an event buffer overflow RonDB delivers nothing more
@@ -170,7 +168,7 @@ TableTailer<TableRow>::TableTailer(Ndb* ndb, DBWatchTable<TableRow>* table,
 template<typename TableRow>
 TableTailer<TableRow>::TableTailer(Ndb* ndb, DBWatchTable<TableRow>* table,
     const int poll_maxTimeToWait, const Barrier barrier)
-: TableTailer(ndb, table, poll_maxTimeToWait, barrier, CatchUpConf{nullptr, nullptr, false, 0, nullptr}) {
+: TableTailer(ndb, table, poll_maxTimeToWait, barrier, CatchUpConf{nullptr, nullptr, 0, nullptr}) {
 }
 
 template<typename TableRow>
@@ -198,7 +196,7 @@ template<typename TableRow>
 void TableTailer<TableRow>::run() {
   try {
     subscribe();
-    if (isLogTailer() && mCatchUp.mAtStart) {
+    if (isLogTailer()) {
       startCatchUp("start");
     } else {
       LOG_INFO(mTable->getName() << " follows events");
@@ -412,7 +410,7 @@ void TableTailer<TableRow>::endEpoch() {
       mHeldAll = false;
       mHeld.clear();
       mHeldEvents = 0;
-    } else {
+    } else if (!events.empty()) {
       mHeldEvents += events.size();
       mHeld.push_back({gci, std::move(events)});
     }
@@ -482,6 +480,8 @@ void TableTailer<TableRow>::sweep() {
   if (room == 0 || room < std::min<size_t>(admission->capacity() / 4, 10000)) {
     return;
   }
+  // Rows released during the pass may still be read by it, and are not to be passed on again.
+  const boost::unordered_set<std::string> inPipeline = admission->keys();
   std::vector<TableRow> rows;
   std::vector<std::string> keys;
   bool full = false;
@@ -492,7 +492,7 @@ void TableTailer<TableRow>::sweep() {
         return true;
       }
       std::string pk = mTable->getPKStr(row);
-      if (admission->isAdmitted(pk)) {
+      if (inPipeline.find(pk) != inPipeline.end()) {
         return true;
       }
       if (rows.size() >= room) {

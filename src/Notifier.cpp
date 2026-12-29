@@ -28,7 +28,7 @@ Notifier::Notifier(const char* connection_string, const char* database_name,
         const HttpClientConfig elastic_client_config, const bool hopsworks,
         const std::string elastic_search_index,
         const int elastic_batch_size, const int elastic_issue_time,
-        const int lru_cap, const bool recovery,
+        const int lru_cap,
         const bool stats, Barrier barrier, const bool reindex, const std::string metricsServer,
         const int elastic_concurrency, const int max_pending_events, const int eventbuffer_max_mb)
 : ClusterConnectionBase(connection_string, database_name, meta_database_name), 
@@ -37,7 +37,7 @@ Notifier::Notifier(const char* connection_string, const char* database_name,
     mElasticSearchIndex(elastic_search_index),
     mElasticBatchsize(elastic_batch_size), mElasticIssueTime(elastic_issue_time),
     mLRUCap(lru_cap),
-    mRecovery(recovery), mStats(stats), mBarrier(barrier), mReindex(reindex), mMetricsServer(metricsServer),
+    mStats(stats), mBarrier(barrier), mReindex(reindex), mMetricsServer(metricsServer),
     mElasticConcurrency(std::max(1, elastic_concurrency)), mMaxPendingEvents(std::max(1, max_pending_events)),
     mEventBufferMaxMB(eventbuffer_max_mb) {
   setup();
@@ -72,6 +72,7 @@ void Notifier::start() {
   }
 
   ptime t2 = getCurrentTime();
+  ElasticSearchBase::sFollowingLogs = true;
   LOG_INFO("ePipe started in " << getTimeDiffInMilliseconds(t1, t2) << " msec");
 
   if (mMutationsTU.isEnabled()) {
@@ -159,7 +160,7 @@ void Notifier::setup() {
     Admission* admission = new Admission(mMaxPendingEvents);
     Admission::registerFor(LogType::FSLOG, admission);
     mFsMutationsTableTailer = new FsMutationsTableTailer(create_event_ndb_connection(mDatabaseName),
-        mPollMaxTimeToWait, mBarrier, CatchUpConf{create_ndb_connection(mDatabaseName), admission, mRecovery,
+        mPollMaxTimeToWait, mBarrier, CatchUpConf{create_ndb_connection(mDatabaseName), admission,
         static_cast<size_t>(mMaxPendingEvents / 2), [this]() { return create_event_ndb_connection(mDatabaseName); }});
 
     MConn* mutations_connections = new MConn[mMutationsTU.mNumReaders];
@@ -182,7 +183,7 @@ void Notifier::setup() {
     Admission* admission = new Admission(capacity);
     Admission::registerFor(LogType::HOPSWORKSLOG, admission);
     mhopsworksOpsLogTailer = new HopsworksOpsLogTailer(create_event_ndb_connection(mMetaDatabaseName),
-        mPollMaxTimeToWait, mBarrier, CatchUpConf{create_ndb_connection(mMetaDatabaseName), admission, mRecovery,
+        mPollMaxTimeToWait, mBarrier, CatchUpConf{create_ndb_connection(mMetaDatabaseName), admission,
         static_cast<size_t>(capacity / 2), [this]() { return create_event_ndb_connection(mMetaDatabaseName); }},
         mProjectsElasticSearch, mLRUCap, mElasticSearchIndex,
         [this](Int64 datasetInodeId) { indexDataset(datasetInodeId); });

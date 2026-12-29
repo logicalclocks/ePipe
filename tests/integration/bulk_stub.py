@@ -3,13 +3,17 @@
 indices and the _meta of their mappings for ePipe's index check. Usage:
 bulk_stub.py <port> <bulk.jsonl> <index.jsonl>"""
 import json
+import os
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = int(sys.argv[1])
 BULK = sys.argv[2]
 INDEX_OPS = sys.argv[3]
+# While this file exists, a request that names held-dir gets no answer.
+HOLD = os.path.join(os.path.dirname(BULK), "hold")
 # Index name to the _meta of its mapping.
 INDICES = {}
 LOCK = threading.Lock()
@@ -25,7 +29,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.wfile.write(data)
+        except BrokenPipeError:
+            pass  # ePipe was killed while it waited
 
     def _body(self):
         n = int(self.headers.get("Content-Length", 0))
@@ -65,6 +72,13 @@ class Handler(BaseHTTPRequestHandler):
                 "_id": "busy", "status": 429, "error": {"type": "es_rejected_execution_exception", "reason": "full"}}}]})
         if busy == 3:
             return self._reply({"message": "OpenSearch Security not initialized."}, 503)
+        if busy == 4:
+            return self._reply({"message": "Bad Request"}, 400)
+        if busy == 5:
+            return self._reply({"took": 1, "errors": True, "items": [{"update": {
+                "_id": "busy", "status": 400, "error": {"type": "index_closed_exception", "reason": "closed"}}}]})
+        while "held-dir" in body and os.path.exists(HOLD):
+            time.sleep(0.2)
         if "too-large" in body and len(actions) > 1:
             return self._reply({"error": "Request Entity Too Large"}, 413)
         rejected = [l for l in lines if l.get("doc", {}).get("name") == "reject.csv"]
