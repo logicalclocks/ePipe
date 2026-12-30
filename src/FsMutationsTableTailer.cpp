@@ -35,7 +35,7 @@ FsMutationsTableTailer::FsMutationsTableTailer(Ndb* ndb, const int poll_maxTimeT
 
 void FsMutationsTableTailer::handleEvent(NdbDictionary::Event::TableEvent eventType, FsMutationRow pre, FsMutationRow row) {
   if (row.isINodeOperation() && row.mOperation != FsUpdate) {
-    CacheSingleton<TopDirCache>::getInstance().placeChanged(row.mInodeId, row.mOperation == FsAdd);
+    CacheSingleton<PlaceCache>::getInstance().placeChanged(row.mInodeId, row.mOperation == FsAdd);
   }
   mLock.lock();
   mCurrentPriorityQueue->push(row);

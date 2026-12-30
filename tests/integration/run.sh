@@ -257,7 +257,7 @@ echo "== Scenario fs: hdfs_metadata_log and ops_log"
 # and an EPIPE_ variable of the kind Kubernetes sets for a Service, which ePipe must ignore.
 export EPIPE_PASSWORD=s3cret EPIPE_METRICS_SERVICE_HOST=10.0.0.1
 # Already current, so the log tests see only what the logs make ePipe write.
-set_meta "{\"epipe\": {\"hopsfs_block_pool\": \"$BP1\", \"documents\": 5}}"
+set_meta "{\"epipe\": {\"hopsfs_block_pool\": \"$BP1\", \"documents\": 6}}"
 start_epipe fs "hopsworks = true" "fs_mutations_tu = 500" "fs_mutations_tu = 5" "fs_mutations_tu = 2" \
   "elastic_addr = localhost:$STUB_PORT" "username = epipe" "log_dir =" "hivecleaner = false"
 unset EPIPE_PASSWORD EPIPE_METRICS_SERVICE_HOST
@@ -339,15 +339,21 @@ fi
 
 echo "== Scenario upgrade: an index built by the previous ePipe, then an unmarked one"
 set_meta "{\"epipe\": {\"hopsfs_block_pool\": \"$BP2\"}}"
+sql hops -e "
+INSERT INTO hdfs_inodes (partition_id, parent_id, name, id, user_id, group_id, size, quota_enabled, is_dir, under_construction, logical_time, meta_enabled, modification_time)
+VALUES (4, 4, '.git', 80, 2, 2, 0, 0, 1, 0, 1, 0, 1700000000800),
+       (80, 80, 'config', 81, 2, 2, 7, 0, 0, 0, 1, 0, 1700000000801),
+       (80, 80, 'hooks', 82, 2, 2, 0, 0, 1, 0, 1, 0, 1700000000802),
+       (82, 82, 'push.sh', 83, 2, 2, 7, 0, 0, 0, 1, 0, 1700000000803);"
 : > "$WORK/index.jsonl"
 start_epipe upgrade "hopsworks = true" "fs_mutations_tu = 500" "fs_mutations_tu = 5" "fs_mutations_tu = 2"
-for _ in $(seq 1 60); do [ "$(documents)" = 5 ] && break; sleep 1; done
+for _ in $(seq 1 60); do [ "$(documents)" = 6 ] && break; sleep 1; done
 sleep 1
 stop_epipe
 expect_log upgrade "Rebuilding index projects from HopsFS block pool $BP2: its documents are from another version of ePipe" \
   "an index with documents of the previous version rebuilt without reindex = true"
-if [ "$(index_ops)" = "DELETE /projects PUT /projects PUT /projects/_mapping" ] && [ "$(documents)" = 5 ]; then
-  echo "PASS the index emptied, rebuilt and marked with documents 5"
+if [ "$(index_ops)" = "DELETE /projects PUT /projects PUT /projects/_mapping" ] && [ "$(documents)" = 6 ]; then
+  echo "PASS the index emptied, rebuilt and marked with documents 6"
 else
   echo "FAIL index operations: $(cat "$WORK/index.jsonl"), documents '$(documents)'"; FAILED=1
 fi
@@ -357,6 +363,7 @@ body = json.loads(create["body"])
 fields = body["mappings"]["properties"]
 sys.exit(0 if fields["modification_time"]["type"] == "date" and fields["extension"]["type"] == "keyword"
          and fields["is_dir"]["type"] == "boolean" and fields["top_dir"]["type"] == "keyword"
+         and fields["hidden"]["type"] == "boolean"
          and fields["tags"]["type"] == "nested" and fields["tags"]["properties"]["schema"]["type"] == "keyword"
          and fields["name"]["fields"]["sort"]["normalizer"] == "epipe_lowercase"
          and "epipe_lowercase" in body["settings"]["analysis"]["normalizer"] else 1)' "$WORK/index.jsonl"; then
@@ -385,7 +392,10 @@ VALUES (3, 3, 'photos', 50, 2, 2, 0, 0, 1, 0, 0, 1, 1700000000500),
        (52, 52, 'dog.png', 53, 2, 2, 9, 0, 0, 0, 1, 0, 1700000000503),
        (3, 3, 'plainset', 54, 2, 2, 0, 0, 1, 0, 0, 0, 1700000000504),
        (54, 54, 'hidden.png', 55, 2, 2, 5, 0, 0, 0, 1, 0, 1700000000505),
-       (50, 50, 'part-0.tmp', 58, 2, 2, 0, 0, 0, 1, 1, 0, 1700000000508);"
+       (50, 50, 'part-0.tmp', 58, 2, 2, 0, 0, 0, 1, 1, 0, 1700000000508),
+       (50, 50, '.cache', 84, 2, 2, 0, 0, 1, 0, 1, 0, 1700000000804),
+       (84, 84, 'thumb.png', 85, 2, 2, 3, 0, 0, 0, 1, 0, 1700000000805),
+       (50, 50, '.DS_Store', 86, 2, 2, 3, 0, 0, 0, 1, 0, 1700000000806);"
 sql hopsworks -e "
 INSERT INTO dataset (id, inode_name, projectId, description, public_ds, searchable, dstype)
 VALUES (1050, 'photos', 119, 'photos', 0, 1, 0), (1051, 'plainset', 119, 'plain', 0, 0, 0);"
@@ -393,29 +403,32 @@ start_epipe added "hopsworks = true" "fs_mutations_tu = 500" "fs_mutations_tu = 
 sql hopsworks -e "
 INSERT INTO ops_log (op_id, op_on, op_type, project_id, dataset_id, inode_id) VALUES (1050, 0, 0, 119, 50, 50), (1051, 0, 0, 119, 54, 54);"
 wait_for "select count(*) from hopsworks.ops_log" 0 "the Adds of both datasets consumed"
-# A file added two directories below photos/2026, so its top directory is found by walking up.
+# A file added two directories below photos/2026, and one below photos/.cache, so their place is found by walking up.
 sql hops -e "
 INSERT INTO hdfs_inodes (partition_id, parent_id, name, id, user_id, group_id, size, quota_enabled, is_dir, under_construction, logical_time, meta_enabled, modification_time)
 VALUES (52, 52, 'sub', 56, 2, 2, 0, 0, 1, 0, 1, 0, 1700000000506),
-       (56, 56, 'bird.png', 57, 2, 2, 3, 0, 0, 0, 1, 0, 1700000000507);
+       (56, 56, 'bird.png', 57, 2, 2, 3, 0, 0, 0, 1, 0, 1700000000507),
+       (84, 84, 'v2', 87, 2, 2, 0, 0, 1, 0, 1, 0, 1700000000807),
+       (87, 87, 'large.png', 88, 2, 2, 3, 0, 0, 0, 1, 0, 1700000000808);
 INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name)
-VALUES (50, 57, 1, 56, 56, 'bird.png', 0, 56, 56, 'bird.png');"
-wait_for "select count(*) from hops.hdfs_metadata_log" 0 "the add of a file deep in photos consumed"
+VALUES (50, 57, 1, 56, 56, 'bird.png', 0, 56, 56, 'bird.png'), (50, 88, 1, 87, 87, 'large.png', 0, 87, 87, 'large.png');"
+wait_for "select count(*) from hops.hdfs_metadata_log" 0 "the adds of two files deep in photos consumed"
 sleep 1
 cp "$WORK/bulk.jsonl" "$WORK/bulk-added.jsonl"
 # HopsFS logs the rename of a directory within a dataset for the directory alone.
 sql hops -e "
 UPDATE hdfs_inodes SET name = '2027', logical_time = 2 WHERE id = 52;
+UPDATE hdfs_inodes SET name = 'cache', logical_time = 2 WHERE id = 84;
 INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name)
-VALUES (50, 52, 2, 50, 50, '2027', 3, 50, 50, '2027');"
-wait_for "select count(*) from hops.hdfs_metadata_log" 0 "the rename of a directory consumed"
+VALUES (50, 52, 2, 50, 50, '2027', 3, 50, 50, '2027'), (50, 84, 2, 50, 50, 'cache', 3, 50, 50, 'cache');"
+wait_for "select count(*) from hops.hdfs_metadata_log" 0 "the renames of two directories consumed"
 sql hopsworks -e "
 UPDATE dataset SET description = 'holiday photos' WHERE id = 1050;
 INSERT INTO ops_log (op_id, op_on, op_type, project_id, dataset_id, inode_id) VALUES (1050, 0, 2, 119, 50, 50);"
 wait_for "select count(*) from hopsworks.ops_log" 0 "the change of a dataset consumed"
 stop_epipe
 python3 -I "$HERE/check.py" moved "$WORK/bulk.jsonl" || FAILED=1
-expect_log added "Dataset photos [50] indexed with the 3 files/directories already in it" \
+expect_log added "Dataset photos [50] indexed with the 6 files/directories already in it" \
   "the files already in a dataset with metadata on indexed when it is added"
 python3 -I "$HERE/check.py" added "$WORK/bulk-added.jsonl" || FAILED=1
 

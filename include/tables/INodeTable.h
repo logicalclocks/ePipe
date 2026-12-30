@@ -28,6 +28,15 @@
 #include "Cache.h"
 #include <boost/algorithm/string/case_conv.hpp>
 
+// Where an inode is in its dataset.
+struct Place {
+  // The directory right below the dataset that holds it: in a project's Users dataset, the member whose home it is.
+  // Empty for the dataset itself and for a file in the dataset's root.
+  std::string mTopDir;
+  // Its name, or that of a directory between it and the dataset, starts with a dot.
+  bool mHidden = false;
+};
+
 struct INodeRow {
   Int64 mParentId = DONT_EXIST_INT64();
   std::string mName;
@@ -50,8 +59,11 @@ struct INodeRow {
   bool mMetaEnabled = false;
   // HopsFS logs a file when it is closed, and logs nothing when one still being written is deleted.
   bool mUnderConstruction = false;
-  // The directory right below the dataset that holds the inode (INodeTable::topDir).
-  std::string mTopDir;
+  Place mPlace;
+
+  bool hasHiddenName() const {
+    return !mName.empty() && mName[0] == '.';
+  }
 
   bool has_xattrs() const {
     return mNumUserXAttrs > 0 ||  mNumSysXAttrs > 0;
@@ -159,7 +171,10 @@ struct INodeRow {
     docWriter.String(extension().c_str());
 
     docWriter.String("top_dir");
-    docWriter.String(mTopDir.c_str());
+    docWriter.String(mPlace.mTopDir.c_str());
+
+    docWriter.String("hidden");
+    docWriter.Bool(mPlace.mHidden);
 
     docWriter.String("user");
     docWriter.String(mUserName.c_str());
@@ -189,17 +204,17 @@ typedef std::vector<INodeRow> INodeVec;
 #define INODE_ID_INDEX "inode_idx"
 
 /*
- * The dataset that holds each directory and the top directory (INodeTable::topDir) of what is in it. The readers share
- * it, since a directory that moves changes both for every directory below. Whenever it holds a directory it also holds
+ * The dataset that holds each directory and the directory's place in it. The readers share it, since a directory that
+ * moves changes both for every directory below. Whenever it holds a directory it also holds
  * each one between that and the dataset, so a change of an inode it does not hold leaves it right; that is why it is
  * emptied when full instead of dropping single entries.
  */
-class TopDirCache {
+class PlaceCache {
 public:
-  TopDirCache(int capacity, const char* prefix) : mCapacity(std::max(1, capacity)), mChanges(0) {
+  PlaceCache(int capacity, const char* prefix) : mCapacity(std::max(1, capacity)), mChanges(0) {
   }
 
-  boost::optional<std::string> get(Int64 directoryId, Int64 datasetId) {
+  boost::optional<Place> get(Int64 directoryId, Int64 datasetId) {
     boost::lock_guard<boost::mutex> guard(mLock);
     auto it = mDirectories.find(directoryId);
     if (it == mDirectories.end() || it->second.first != datasetId) {
@@ -215,7 +230,7 @@ public:
 
   // Keeps the directories of one way up, unless the cache was emptied or an inode left its place since changes() gave `changes`, before the
   // way up was read.
-  void put(const std::vector<Int64>& directories, Int64 datasetId, const std::string& top, Uint64 changes) {
+  void put(const std::vector<std::pair<Int64, Place>>& directories, Int64 datasetId, Uint64 changes) {
     boost::lock_guard<boost::mutex> guard(mLock);
     if (changes != mChanges) {
       return;
@@ -225,8 +240,8 @@ public:
       clear();
       return;
     }
-    for (Int64 directory : directories) {
-      mDirectories[directory] = std::make_pair(datasetId, top);
+    for (const std::pair<Int64, Place>& directory : directories) {
+      mDirectories[directory.first] = std::make_pair(datasetId, directory.second);
     }
   }
 
@@ -252,7 +267,7 @@ private:
 
   const size_t mCapacity;
   boost::mutex mLock;
-  boost::unordered_map<Int64, std::pair<Int64, std::string>> mDirectories;
+  boost::unordered_map<Int64, std::pair<Int64, Place>> mDirectories;
   Uint64 mChanges;
 };
 
@@ -260,7 +275,7 @@ class INodeTable : public DBTable<INodeRow> {
 public:
 
   INodeTable(int lru_cap) : DBTable("hdfs_inodes"), mUsersTable(lru_cap),
-  mGroupsTable(lru_cap), mTopDirs(CacheSingleton<TopDirCache>::getInstance(lru_cap, "TopDir")) {
+  mGroupsTable(lru_cap), mPlaces(CacheSingleton<PlaceCache>::getInstance(lru_cap, "Place")) {
     addColumn("parent_id");
     addColumn("name");
     addColumn("partition_id");
@@ -308,43 +323,45 @@ public:
     return inodes;
   }
 
-  /*
-   * The name of the directory right below the dataset that holds the inode: in a project's Users dataset, the
-   * member whose home it is. Empty for the dataset itself and for a file in the dataset's root; none when the inode is
-   * not in the dataset.
-   */
-  boost::optional<std::string> topDir(Ndb* connection, const INodeRow& inode, Int64 datasetId) {
+  // The place of what a directory of the dataset, or the dataset itself, holds; `directory` is that one's own place.
+  static Place placeIn(const Place& directory, bool isDataset, const INodeRow& inode) {
+    Place place;
+    place.mTopDir = !isDataset ? directory.mTopDir : inode.mIsDir ? inode.mName : std::string();
+    place.mHidden = directory.mHidden || inode.hasHiddenName();
+    return place;
+  }
+
+  // None when the inode is not in the dataset.
+  boost::optional<Place> place(Ndb* connection, const INodeRow& inode, Int64 datasetId) {
     if (inode.mId == datasetId) {
-      return std::string();
+      return Place();
     }
-    if (inode.mParentId == datasetId) {
-      return inode.mIsDir ? inode.mName : std::string();
-    }
-    Uint64 changes = mTopDirs.changes();
-    std::vector<Int64> wayUp;
-    boost::optional<std::string> top;
+    Uint64 changes = mPlaces.changes();
+    std::vector<INodeRow> wayUp;
+    boost::optional<Place> above;
     Int64 id = inode.mParentId;
-    // HopsFS's own path depth limit; a longer way up means a broken chain.
-    while (wayUp.size() < 1000) {
-      top = mTopDirs.get(id, datasetId);
-      if (top) {
+    while (id != datasetId) {
+      above = mPlaces.get(id, datasetId);
+      if (above) {
         break;
       }
       INodeRow dir = getByInodeId(connection, id);
-      if (dir.mId != id) {
+      // HopsFS's own path depth limit; a longer way up means a broken chain.
+      if (dir.mId != id || wayUp.size() >= 1000) {
         return boost::none;
       }
-      wayUp.push_back(id);
-      if (dir.mParentId == datasetId) {
-        top = dir.mName;
-        break;
-      }
+      wayUp.push_back(dir);
       id = dir.mParentId;
     }
-    if (top) {
-      mTopDirs.put(wayUp, datasetId, *top, changes);
+    std::vector<std::pair<Int64, Place>> directories;
+    for (auto dir = wayUp.rbegin(); dir != wayUp.rend(); ++dir) {
+      above = placeIn(above.get_value_or(Place()), !above, *dir);
+      directories.push_back(std::make_pair(dir->mId, *above));
     }
-    return top;
+    if (!directories.empty()) {
+      mPlaces.put(directories, datasetId, changes);
+    }
+    return placeIn(above.get_value_or(Place()), !above, inode);
   }
 
   INodeRow withOwner(Ndb* connection, INodeRow row) {
@@ -475,7 +492,7 @@ public:
 private:
   UserTable mUsersTable;
   GroupTable mGroupsTable;
-  TopDirCache& mTopDirs;
+  PlaceCache& mPlaces;
   boost::optional<bool> mHasUniqueIdIndex;
 
 };

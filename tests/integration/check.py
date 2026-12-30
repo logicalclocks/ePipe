@@ -65,7 +65,8 @@ def fs(ops):
 
 
 def reindex(ops):
-    ids = sorted({i for a, i, d in ops if a == "update" and d.get("doc_type")})
+    # 80 to 83 are the hidden files the upgrade scenario adds to ds and checks.
+    ids = sorted({i for a, i, d in ops if a == "update" and d.get("doc_type")} - {80, 81, 82, 83})
     return all([
         expect(ids == [3, 4, 5, 6, 8], "only the project, ds and its files reindexed"),
         expect(any(i == 5 and "xattr" in d for a, i, d in ops if d), "xattr reindexed"),
@@ -81,6 +82,9 @@ def upgrade(ops):
         expect(any(i == 4 and d.get("doc_type") == "ds" and d.get("name") == "ds" and d.get("is_dir") is True
                    and d.get("extension") == "" and d.get("user") == "demo__meb10000" for a, i, d in ops if d),
                "a dataset's own document carries its name, owner, is_dir and no extension"),
+        expect(all(inode_doc(ops, i, hidden=True, top_dir=".git") for i in (80, 81, 82, 83))
+               and inode_doc(ops, 5, hidden=False),
+               "a rebuild marks a folder with a dot name, and all in it, as hidden"),
     ])
 
 
@@ -95,6 +99,11 @@ def added(ops):
                "the walk gives each file and folder the directory right below the dataset that holds it"),
         expect(inode_doc(ops, 57, top_dir="2026", dataset_id=50),
                "a file added two directories down gets its top directory by walking up"),
+        expect(all(inode_doc(ops, i, hidden=True) for i in (84, 85, 86))
+               and all(inode_doc(ops, i, hidden=False) for i in (51, 52, 53, 57)),
+               "the walk marks a file or folder with a dot name, and what the folder holds, as hidden"),
+        expect(inode_doc(ops, 88, hidden=True, top_dir=".cache"),
+               "a file added two directories below a hidden folder is hidden, by walking up"),
         expect(any(i == 50 and d.get("doc_type") == "ds" and d.get("name") == "photos" for a, i, d in ops if d),
                "photos' own document carries its name"),
         expect(not actions(ops, 55), "nothing in plainset, whose metadata is off, indexed"),
@@ -114,6 +123,9 @@ def moved(ops):
         expect(all(last_doc(ops, i).get("top_dir") == "2027" for i in (53, 56, 57)),
                "all below a renamed directory indexed with its new name as their top directory"),
         expect(last_doc(ops, 51).get("top_dir") == "", "a file beside it keeps its own"),
+        expect(all(last_doc(ops, i).get("hidden") is False for i in (84, 85, 87, 88))
+               and last_doc(ops, 86).get("hidden") is True,
+               "all below a hidden folder renamed to a name without a dot no longer hidden, a dot file beside it still"),
         expect(any(i == 50 and d.get("description") == "holiday photos" for a, i, d in ops if d),
                "a changed description indexed, not the one ePipe had cached"),
     ])

@@ -185,13 +185,12 @@ void Reindexer::run() {
 }
 
 int Reindexer::copyFiles(INodeTable& inodesTable, Int64 datasetInodeId, int projectId) {
-  // Each directory with the directory right below the dataset that holds it.
-  std::stack<std::pair<Int64, std::string>> dirs;
-  dirs.push(std::make_pair(datasetInodeId, std::string()));
+  std::stack<std::pair<Int64, Place>> dirs;
+  dirs.push(std::make_pair(datasetInodeId, Place()));
   int copied = 0;
   while (!dirs.empty()) {
     Int64 dirInodeId = dirs.top().first;
-    std::string topDir = dirs.top().second;
+    Place dirPlace = dirs.top().second;
     dirs.pop();
     LOG_DEBUG("Copy Dir " << dirInodeId << " : remaining " << dirs.size() << " dirs");
     //The partition id is the parent id for all files and directories under project subtree
@@ -204,9 +203,9 @@ int Reindexer::copyFiles(INodeTable& inodesTable, Int64 datasetInodeId, int proj
       if (inode.mUnderConstruction) {
         continue;
       }
-      inode.mTopDir = dirInodeId != datasetInodeId ? topDir : inode.mIsDir ? inode.mName : "";
+      inode.mPlace = INodeTable::placeIn(dirPlace, dirInodeId == datasetInodeId, inode);
       if (inode.mIsDir) {
-        dirs.push(std::make_pair(inode.mId, inode.mTopDir));
+        dirs.push(std::make_pair(inode.mId, inode.mPlace));
       }
       bulk.push(inode.mId, Utils::getCurrentTime(), inode.to_create_json(mSearchIndex, datasetInodeId, projectId));
       copied++;

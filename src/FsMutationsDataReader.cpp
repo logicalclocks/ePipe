@@ -99,13 +99,13 @@ void FsMutationsDataReader::createJSON(Fmq* pending, INodeMap& inodes,
       if (mHopsworksEnabled) {
         datasetINodeId = row.mDatasetINodeId;
         projectId = *projects[row.mDatasetINodeId];
-        boost::optional<std::string> topDir = mInodesTable.topDir(mNdbConnection.hopsConnection, inode, datasetINodeId);
-        if (!topDir) {
+        boost::optional<Place> place = mInodesTable.place(mNdbConnection.hopsConnection, inode, datasetINodeId);
+        if (!place) {
           // It left the dataset since. HopsFS logs that for each file, and those rows decide about its document.
           bulk.push(mFSLogTable.getLogRemovalHandler(row), row.mInodeId, row.mEventCreationTime, "");
           continue;
         }
-        inode.mTopDir = *topDir;
+        inode.mPlace = *place;
       }
       // A file or folder moved in from a dataset ePipe does not follow already holds xattrs, of which no xattr
       // event follows.
@@ -118,7 +118,7 @@ void FsMutationsDataReader::createJSON(Fmq* pending, INodeMap& inodes,
         }
         bulk.push(nullptr, row.mInodeId, row.mEventCreationTime, tagsUpdateJson(mSearchIndex, row.mInodeId, current));
       }
-      // HopsFS logs a rename within a dataset for the directory alone, while the top directory of all below it changes.
+      // HopsFS logs a rename within a dataset for the directory alone, while the place of all below it changes.
       bool walk = mHopsworksEnabled && row.mOperation == FsRename && inode.mIsDir && inode.mId != datasetINodeId;
       if (walk) {
         row.mWalk = boost::make_shared<WalkProgress>();
