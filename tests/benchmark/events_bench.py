@@ -185,6 +185,13 @@ def report(consumer, written, missing, extra, warmup=0.0):
     return result["drained_s"]
 
 
+def positive(text):
+    number = int(text)
+    if number < 1:
+        raise argparse.ArgumentTypeError(f"{text} is not 1 or more")
+    return number
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("mode", choices=["ladder", "burst", "steady", "watch"])
@@ -195,9 +202,9 @@ def main():
     parser.add_argument("--rates", default="10,100,1000,2000,5000,10000")
     parser.add_argument("--rate", type=int, default=200)
     parser.add_argument("--seconds", type=float, default=15)
-    parser.add_argument("--rows", type=int, default=100000)
-    parser.add_argument("--writers", type=int, default=4)
-    parser.add_argument("--chunk", type=int, default=1000)
+    parser.add_argument("--rows", type=positive, default=100000)
+    parser.add_argument("--writers", type=positive, default=4)
+    parser.add_argument("--chunk", type=positive, default=1000)
     parser.add_argument("--timeout", type=float, default=120)
     parser.add_argument("--no-wait", action="store_true", help="burst: leave the rows for ePipe to find")
     args = parser.parse_args()

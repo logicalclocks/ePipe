@@ -41,8 +41,6 @@ void EventService::start() {
     MetricsProviders* metrics = new MetricsProviders({mLease, this, mPublisher});
     mHttpServerThread = boost::thread(&HttpServer::run, new HttpServer(mConfig.mMetricsServer, *metrics));
   }
-  mClusterWatch = boost::thread(&EventService::watchCluster, this);
-
   // RonDB may have come back without the lease of this process, which then exits before watchCluster gets to it. So may
   // one that is stopped.
   mLease->beforeExit([this]() {
@@ -50,6 +48,7 @@ void EventService::start() {
       noteOverflows();
     }
   });
+  mClusterWatch = boost::thread(&EventService::watchCluster, this);
   mLease->acquire();
   mActive = true;
   mPublisher->start();

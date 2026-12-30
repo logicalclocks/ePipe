@@ -537,8 +537,9 @@ void TableTailer<TableRow>::sweep() {
       withNdbRetry(mTable->getName() + " row from the log", [&]() {
         handleEvent(NdbDictionary::Event::TE_INSERT, row, row);
       });
-      // Handed on as a copy: many large rows are not to be held twice.
-      row = TableRow();
+      // Handed on as a copy: many large rows are not to be held twice. Assigning an empty row would keep the memory of
+      // its strings.
+      const TableRow done = std::move(row);
     }
     barrierChanged();
     mCatchUpRows += rows.size();

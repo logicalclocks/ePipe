@@ -69,6 +69,8 @@ public:
 
   // What a process does before it exits without the lease, and before it gives the lease away. To be set before acquire.
   void beforeExit(std::function<void()> action) {
+    // A signal can ask for handOver already.
+    boost::lock_guard<boost::mutex> guard(mHandOverLock);
     mBeforeExit = action;
   }
 

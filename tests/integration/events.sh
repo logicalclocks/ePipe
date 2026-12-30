@@ -94,6 +94,10 @@ no_events_left() { [ "$(log_rows 'where operation <> 6')" = 0 ]; }
 no_event_of_other() { [ "$(log_rows 'where dataset_id = 40')" = 0 ]; }
 overflows() { grep -c '"type":"overflow"' "$RECORDS" || true; }
 overflows_are() { [ "$(overflows)" = "$1" ]; }
+# Both instances may note one, so a partition can have more than one.
+partitions_with_overflow_are() {
+  [ "$(grep '"type":"overflow"' "$RECORDS" | sed -E 's/^Partition:([0-9]+).*"project":"([^"]*)".*/\1 \2/' | sort -u | wc -l)" = "$1" ]
+}
 records_are() { [ "$(wc -l < "$RECORDS")" = "$1" ]; }
 
 event() {
@@ -297,7 +301,7 @@ sleep 5
 check "the active instance exits, to start with an empty memory" bash -c "! kill -0 ${PIDS[a]} 2>/dev/null"
 gone a
 start a
-within 30000 "the readers of both topics are told" overflows_are 5
+within 30000 "the readers of both topics are told" partitions_with_overflow_are 5
 sleep 2
 settle overflow
 signal b KILL; gone b
