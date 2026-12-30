@@ -31,8 +31,8 @@ ProjectsElasticSearch::ProjectsElasticSearch(const HttpClientConfig elastic_clie
   mElasticBulkAddr = getElasticSearchBulkUrl();
 }
 
-// RonDB changes MaxDMLOperationsPerTransaction rows at most in one transaction, 32768 by default. Rows whose event has
-// nothing to send add no bytes to a request, so their number has no other bound.
+// Below any MaxDMLOperationsPerTransaction a RonDB for HopsFS runs with. Rows whose event has nothing to send add no
+// bytes to a request, so their number has no other bound.
 static const size_t MAX_ROWS_PER_TRANSACTION = 1000;
 
 template<typename LogTable>

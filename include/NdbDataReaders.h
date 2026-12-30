@@ -21,17 +21,10 @@
 #define NDBDATAREADERS_H
 
 #include "NdbDataReader.h"
-#include "ConcurrentPriorityQueue.h"
+#include <map>
 #include <boost/atomic.hpp>
 
 typedef boost::atomic<Uint64> AtomicLong;
-
-struct BulkIndexComparator {
-  
-  bool operator()(const eBulk &r1, const eBulk &r2) const {
-    return r1.mProcessingIndex > r2.mProcessingIndex;
-  }
-};
 
 template<typename Data, typename Conn>
 class NdbDataReaders : public DataReaderOutHandler{
@@ -50,16 +43,15 @@ private:
   boost::thread mThread;
   
   ConcurrentQueue<std::vector<Data>*>* mBatchedQueue;
-  ConcurrentPriorityQueue<eBulk, BulkIndexComparator >* mWaitingOutQueue;
   
-  // Held while bulks are released, so that no reader finds the next bulk before mLastSent says it is next.
   boost::mutex mReleaseLock;
-  AtomicLong mLastSent;
+  // Bulks whose turn has not come, by index. Guarded by mReleaseLock, as is mLastSent.
+  std::map<Uint64, eBulk> mWaitingOut;
+  Uint64 mLastSent;
   AtomicLong mCurrIndex;
   drvec_size_type mRoundRobinDrIndex;
   
   void run();
-  void processWaiting();
   
 protected:
   std::vector<NdbDataReader<Data, Conn>* > mDataReaders;
@@ -69,7 +61,6 @@ template<typename Data, typename Conn>
 NdbDataReaders<Data, Conn>::NdbDataReaders(TimedRestBatcher* batcher) : timedRestBatcher(batcher) {
   mStarted = false;
   mBatchedQueue = new ConcurrentQueue<std::vector<Data>*>();
-  mWaitingOutQueue = new ConcurrentPriorityQueue<eBulk, BulkIndexComparator>();
   mLastSent = 0; 
   mCurrIndex = 0;
   mRoundRobinDrIndex = -1;
@@ -112,27 +103,13 @@ void NdbDataReaders<Data, Conn>::processBatch(std::vector<Data>* data_batch) {
 template<typename Data, typename Conn>
 void NdbDataReaders<Data, Conn>::writeOutput(eBulk out) {
   boost::lock_guard<boost::mutex> guard(mReleaseLock);
-  mWaitingOutQueue->push(out);
-  processWaiting();
-}
-
-template<typename Data, typename Conn>
-void NdbDataReaders<Data, Conn>::processWaiting() {
-  while (!mWaitingOutQueue->empty()) {
-    boost::optional<eBulk> out_ptr = mWaitingOutQueue->pop();
-    if (out_ptr) {
-      eBulk out = out_ptr.get();
-      if (out.mProcessingIndex == mLastSent + 1) {
-        LOG_INFO("publish enriched events with index [" << out.mProcessingIndex << "] to Elastic");
-        timedRestBatcher->addData(out);
-        mLastSent++;
-      } else {
-        mWaitingOutQueue->push(out);
-        break;
-      }
-    } else {
-      break;
-    }
+  const Uint64 index = out.mProcessingIndex;
+  mWaitingOut.emplace(index, std::move(out));
+  for (auto next = mWaitingOut.begin(); next != mWaitingOut.end() && next->first == mLastSent + 1;
+       next = mWaitingOut.erase(next)) {
+    LOG_INFO("publish enriched events with index [" << next->first << "] to Elastic");
+    timedRestBatcher->addData(std::move(next->second));
+    mLastSent++;
   }
 }
 

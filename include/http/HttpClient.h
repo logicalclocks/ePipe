@@ -145,7 +145,7 @@ private:
   std::vector<HttpAddress> mEndpoints;
   HttpClientConfig mConfig;
   unsigned long mRoundRobinIndex;
-  boost::optional<ptime> mUnauthorizedSince;
+  boost::optional<std::chrono::steady_clock::time_point> mUnauthorizedSince;
 
   HttpAddress& getEndpoint(){
     return mEndpoints[mRoundRobinIndex];
@@ -179,8 +179,8 @@ private:
         }
       }
     }while(!response.mSuccess);
-    if (response.mCode == 429 || response.mCode >= 500) {
-      // The caller's next attempt goes to another server.
+    if (response.mCode == 404 || response.mCode == 429 || response.mCode >= 500) {
+      // The caller's next attempt goes to another server. A 404 may come from something else at this address.
       getAnotherEndpoint();
     }
     checkAuthorized(response);
@@ -190,13 +190,17 @@ private:
   // OpenSearch answers 401 to everyone until it has loaded its accounts, so ePipe waits. After that the password has
   // changed, and ePipe reads the new one when it starts again.
   void checkAuthorized(const HttpResponse& response){
+    const auto now = std::chrono::steady_clock::now();
+    if (!response.mSuccess || response.mCode >= 500) {
+      return; // says nothing about the password
+    }
     if (response.mCode != 401) {
       mUnauthorizedSince = boost::none;
     } else if (!mUnauthorizedSince) {
-      mUnauthorizedSince = Utils::getCurrentTime();
-    } else if (Utils::getTimeDiffInSeconds(*mUnauthorizedSince, Utils::getCurrentTime()) > UNAUTHORIZED_LIMIT_SECONDS) {
+      mUnauthorizedSince = now;
+    } else if (now - *mUnauthorizedSince > UNAUTHORIZED_LIMIT) {
       LOG_FATAL("OpenSearch has refused the password of user " << mConfig.mUserName << " for "
-                << UNAUTHORIZED_LIMIT_SECONDS << " seconds; ePipe exits to start with the current one");
+                << UNAUTHORIZED_LIMIT.count() << " seconds; ePipe exits to start with the current one");
     }
   }
 
@@ -204,7 +208,7 @@ private:
   static constexpr std::chrono::seconds CONNECT_LIMIT{30};
   static constexpr std::chrono::seconds EXCHANGE_LIMIT{120};
   static constexpr std::chrono::seconds SHUTDOWN_LIMIT{5};
-  static constexpr int UNAUTHORIZED_LIMIT_SECONDS = 600;
+  static constexpr std::chrono::seconds UNAUTHORIZED_LIMIT{600};
 
   HttpResponse request(HttpAddress& endpoint, http::verb verb, const std::string& target, const std::string& data){
     LOG_INFO(verb << " "<< endpoint.mHost << target);

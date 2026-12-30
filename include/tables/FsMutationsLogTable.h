@@ -21,8 +21,8 @@
 #define FSMUTATIONSLOGTABLE_H
 
 #include "DBWatchTable.h"
-#include "ConcurrentPriorityQueue.h"
 #include "ConcurrentQueue.h"
+#include <boost/heap/priority_queue.hpp>
 
 enum FsOpType {
   FsAdd = 0,
@@ -227,7 +227,6 @@ struct FsMutationRowComparator {
   }
 };
 
-//typedef ConcurrentPriorityQueue<FsMutationRow, FsMutationRowComparator> CFSpq;
 typedef std::vector<FsMutationRow> Fmq;
 typedef ConcurrentQueue<FsMutationRow> CFSq;
 typedef boost::heap::priority_queue<FsMutationRow, boost::heap::compare<FsMutationRowComparator> > FSpq;

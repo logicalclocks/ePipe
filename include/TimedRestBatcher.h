@@ -119,10 +119,10 @@ struct eBulk {
   }
 
   void add(eEvent e){
-    mEvents.push_back(e);
     mJSONLength += e.getJSON().length();
     mArrivalTimes.push_back(e.getArrivalTime());
     mLogHandlers.push_back(e.getLogHandler());
+    mEvents.push_back(std::move(e));
   }
 
   std::string batchJSON(){

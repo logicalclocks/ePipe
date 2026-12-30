@@ -63,7 +63,7 @@ void TimedRestBatcher::addData(eBulk data) {
   }
   std::vector<eBulk> byLane(getLanes());
   for (eEvent& event : data.mEvents) {
-    byLane[static_cast<Uint64>(event.getKey()) % getLanes()].add(event);
+    byLane[static_cast<Uint64>(event.getKey()) % getLanes()].add(std::move(event));
   }
   for (int i = 0; i < getLanes(); i++) {
     if (byLane[i].mEvents.empty()) {

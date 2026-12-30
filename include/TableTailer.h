@@ -358,13 +358,14 @@ void TableTailer<TableRow>::poll() {
       case NdbDictionary::Event::TE_UPDATE:
         mEpochEvents.push_back({type, mTable->getRow(mRecAttrPre.data()), mTable->getRow(mRecAttr.data())});
         break;
-      case NdbDictionary::Event::TE_INCONSISTENT:
       case NdbDictionary::Event::TE_NODE_FAILURE:
         LOG_WARN(mTable->getName() << ": " << getEventName(type) << " in epoch " << epoch << ", events may be lost");
         mEpochLost = true;
         break;
+      case NdbDictionary::Event::TE_INCONSISTENT:
+        // The epoch may be the first of a gap for lack of memory as well, which RonDB then does not report.
       case NdbDictionary::Event::TE_OUT_OF_MEMORY:
-        resubscribe("events lost: the event buffer is full in epoch " + std::to_string(epoch), false);
+        resubscribe(std::string("events lost: ") + getEventName(type) + " in epoch " + std::to_string(epoch), false);
         return;
       case NdbDictionary::Event::TE_DROP:
         LOG_FATAL(mTable->getName() << " was dropped, as when a change of its schema replaces it; ePipe exits, and "
