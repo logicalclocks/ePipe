@@ -25,6 +25,7 @@
 #include "HopsworksOpsLogTailer.h"
 #include "ClusterConnectionBase.h"
 #include "http/server/HttpServer.h"
+#include "Lease.h"
 
 #include <boost/asio.hpp>
 #include <boost/bind/bind.hpp>
@@ -39,7 +40,8 @@ public:
           const int elastic_batch_size, const int elastic_issue_time,
           const int lru_cap, const bool stats,
           Barrier barrier, const bool reindex, const std::string metricsServer,
-          const int elastic_concurrency, const int max_pending_events, const int eventbuffer_max_mb);
+          const int elastic_concurrency, const int max_pending_events, const int eventbuffer_max_mb,
+          const std::string instance);
   void start();
   virtual ~Notifier();
 
@@ -61,6 +63,8 @@ private:
   const int mElasticConcurrency;
   const int mMaxPendingEvents;
   const int mEventBufferMaxMB;
+
+  Lease* mLease;
 
   ProjectsElasticSearch* mProjectsElasticSearch;
 

@@ -9,7 +9,7 @@ Compatibility
 |-----------|---------|
 | RonDB (NDB API, `librondbclient`) | 26.10 |
 | HopsFS schema (`hops` database) | 3.4.3.x, from `hops-metadata-dal-impl-ndb-enterprise` |
-| Hopsworks schema (`hopsworks` database) | `project`, `dataset` and `ops_log` as in Hopsworks 4 and 5 |
+| Hopsworks schema (`hopsworks` database) | `project`, `dataset` and `ops_log` as in Hopsworks 4 and 5, `epipe_lease` as in Hopsworks 5.4 |
 
 File and app provenance are not supported: HopsFS dropped their tables (`hdfs_file_provenance_log`, `hdfs_file_provenance_xattrs_buffer`, `yarn_app_provenance_log`) in schema 3.2.0.14.
 
@@ -77,6 +77,28 @@ A walk and a rebuild read the files of one directory into memory at once, about 
 | `max_pending_events` | 100000 | log rows held in memory |
 | `eventbuffer_max_mb` | 128 | MB of RonDB event buffer per tailed table |
 
+Several instances
+=================
+
+One instance at a time does the work. Any number can run: the others stand by, and one of them takes over when the active one stops. A single instance works the same way, without anybody to take over from it.
+
+The row `search` of `hopsworks.epipe_lease` says which instance is active. Its holder raises `beat` all the time. An instance that sees it stand still takes the lease and raises `term`. Each instance times the others with its own clock, so the clocks need not agree.
+
+| | |
+|---|---|
+| Renewal | every 2 s; one that fails is tried again at once |
+| No confirmed renewal for 8 s | the active instance sends nothing until it has renewed the lease |
+| No change of the row for 12 s | an instance that stands by takes over |
+| SIGTERM | the active instance waits up to 5 s for the answers to what it has sent, then gives the lease to the instance that is ready, or to whoever comes when none is |
+| Restart under the same name | takes the lease at once |
+| Another instance has the lease | the former holder exits |
+
+A former holder does no harm when it wakes up: the lease is checked before each request to OpenSearch and in each transaction that deletes log rows. The row it was working on is still in the log, so the new holder handles it.
+
+Instances are told apart by `instance`, by default the host's name, which is the pod's name in Kubernetes. No two running instances may share one. An instance that stands by serves its metrics, follows no logs and sends nothing to OpenSearch. `epipe_active{service="search"}` is 1 on the active instance, and `epipe_candidate_ready{service="search"}` is 1 there while another is ready to take over.
+
+`epipe_lease` and its rows come from Hopsworks' database migration. ePipe waits while they are missing.
+
 The index and the file system
 =============================
 
@@ -91,14 +113,16 @@ The `_meta` of the `projects` index mapping records the HopsFS file system the i
 | no file system yet | nothing recorded | waits for HopsFS to be formatted |
 | no file system | a file system | exits; with `reindex = true`, waits for HopsFS to be formatted and rebuilds the index |
 
-A rebuild deletes the index, creates it again from its template and the fields ePipe writes, writes its documents from RonDB, records the file system and the version, and then follows the logs. While it runs, `epipe.rebuild` in the `_meta` identifies it; when the index has lost that at the end, because it was deleted meanwhile, ePipe rebuilds it again. The index holds nothing RonDB does not, so a rebuild from the same file system loses nothing; search results are incomplete while it runs. `reindex = true` can stay set: an index built from the file system that RonDB holds is not rebuilt. To rebuild one anyway, delete the index and restart ePipe.
+While RonDB has no `epipe_lease` either, as right after an initial restart, ePipe waits for that table first.
+
+A rebuild deletes the index, creates it again from its template and the fields ePipe writes, writes its documents from RonDB, records the file system, the version and the index's own UUID, and then follows the logs. A mark with the UUID of another index does not count, so an instance that lost its lease during a rebuild cannot mark the index of its successor as complete. While it runs, `epipe.rebuild` in the `_meta` identifies it; when the index has lost that at the end, because it was deleted meanwhile, ePipe rebuilds it again. The index holds nothing RonDB does not, so a rebuild from the same file system loses nothing; search results are incomplete while it runs. `reindex = true` can stay set: an index built from the file system that RonDB holds is not rebuilt. To rebuild one anyway, delete the index and restart ePipe.
 
 An initial restart of RonDB loses its data, and with it the events ePipe defined. A cluster failure otherwise keeps them, so when ePipe subscribes again after one and finds its event gone, it exits. Then either:
 
 * restore RonDB from a backup. The file system comes back with it, and ePipe carries on when it starts again, including with the log rows the backup held. The index then differs from RonDB by the changes made after the backup, until it is rebuilt: delete the `projects` index and restart ePipe.
 * or start ePipe with `reindex = true` (`EPIPE_REINDEX=true`; `epipe.config.reindex` in the Hopsworks Helm chart) to rebuild the index from what RonDB holds.
 
-On the index, ePipe's OpenSearch user needs `write` and `create_index` for documents and the `_meta`, `indices:admin/mappings/get` to read the `_meta`, and `indices:admin/delete` to rebuild it.
+On the index, ePipe's OpenSearch user needs `write` and `create_index` for documents and the `_meta`, `indices:admin/get` to read the `_meta` and the UUID, and `indices:admin/delete` to rebuild it.
 
 How To build
 ============
@@ -189,9 +213,9 @@ A description of the allowed configuration parameters can be found in the config
 ./ePipe -d
 ```
 
-ePipe takes one API node slot in the RonDB cluster.
+Each instance of ePipe takes one API node slot in the RonDB cluster.
 
 How To Test
 ============
 
-`tests/integration/run.sh` runs ePipe against a local RonDB cluster; see [tests/integration/README.md](tests/integration/README.md).
+`tests/integration/run.sh` runs ePipe, and `tests/integration/lease.sh` several instances of it, against a local RonDB cluster; see [tests/integration/README.md](tests/integration/README.md).

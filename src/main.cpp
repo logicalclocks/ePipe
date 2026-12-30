@@ -26,16 +26,37 @@
 
 namespace po = boost::program_options;
 
-// Nothing is lost by stopping at once: a log row is deleted only after its document is written. Without a handler
-// the kernel ignores SIGTERM for the first process of a container.
-static void stop(int) {
+// Nothing is lost by stopping at once: a log row is deleted only after its document is written. Handing the lease over
+// spares the other instance the wait for it to run out.
+static void waitForStop(const sigset_t signals) {
+  int signal;
+  sigwait(&signals, &signal);
+  boost::thread([]() {
+    boost::this_thread::sleep(boost::posix_time::seconds(10));
+    _exit(EXIT_SUCCESS);
+  }).detach();
+  if (Lease::get() != nullptr) {
+    Lease::get()->handOver();
+  }
   _exit(EXIT_SUCCESS);
 }
 
+static std::string hostName() {
+  char name[256] = "";
+  gethostname(name, sizeof(name) - 1);
+  return name;
+}
+
 int main(int argc, char** argv) {
-  std::signal(SIGTERM, stop);
-  std::signal(SIGINT, stop);
-  
+  // Blocked in every thread but the one that waits for them. The kernel discards an unblocked signal without a handler
+  // for the first process of a container.
+  sigset_t signals;
+  sigemptyset(&signals);
+  sigaddset(&signals, SIGTERM);
+  sigaddset(&signals, SIGINT);
+  pthread_sigmask(SIG_BLOCK, &signals, nullptr);
+  boost::thread(waitForStop, signals).detach();
+
   try {
     std::string connection_string;
     std::string database_name = "hops";
@@ -54,6 +75,8 @@ int main(int argc, char** argv) {
     int elastic_concurrency = 4;
     int max_pending_events = 100000;
     int eventbuffer_max_mb = 128;
+    // In Kubernetes the pod's name.
+    std::string instance = hostName();
 
     int lru_cap = DEFAULT_MAX_CAPACITY;
     bool stats = true;
@@ -118,6 +141,8 @@ int main(int argc, char** argv) {
         ("eventbuffer_max_mb",
          po::value<int>(&eventbuffer_max_mb)->default_value(eventbuffer_max_mb),
          "cap in MB on each RonDB event buffer; past it events are read from the log table instead")
+        ("instance", po::value<std::string>(&instance)->default_value(instance),
+         "name of this instance, which no other running instance has; one instance at a time does the work and the others stand by")
         ("lru_cap", po::value<int>(&lru_cap)->default_value(lru_cap), "LRU Cache max capacity")
         ("stats", po::value<bool>(&stats)->default_value(stats),
          "enable or disable the metrics server")
@@ -218,6 +243,7 @@ int main(int argc, char** argv) {
       {barrier == EPOCH || barrier == GCI, "barrier is 0 (EPOCH) or 1 (GCI)"},
       {elastic_batch_size >= 1 && elastic_issue_time >= 1 && elastic_concurrency >= 1,
        "elastic_batch, ewait_time and elastic_concurrency are at least 1"},
+      {!instance.empty() && instance.size() <= 253, "instance has 1 to 253 characters"},
       {max_pending_events >= 1 && eventbuffer_max_mb >= 1, "max_pending_events and eventbuffer_max_mb are at least 1"},
       {mutations_tu.mWaitTime >= 0 && mutations_tu.mBatchSize >= 0 && mutations_tu.mNumReaders >= 0,
        "the three values of fs_mutations_tu are not negative"},
@@ -248,7 +274,7 @@ int main(int argc, char** argv) {
                                      lru_cap,
                                      stats, barrier,
                                      reindex, metricsServer, elastic_concurrency,
-                                     max_pending_events, eventbuffer_max_mb);
+                                     max_pending_events, eventbuffer_max_mb, instance);
     notifer->start();
     return EXIT_SUCCESS;
   }catch(const po::error &ex){

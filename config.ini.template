@@ -9,6 +9,10 @@ connection = 127.0.0.1:1186
 database = hops
 meta_database = hopsworks
 poll_maxTimeToWait = 2000
+
+# one instance at a time does the work and the others stand by; no two running instances may have the same name
+# (default: the host's name)
+# instance =
 lru_cap = 10000
 
 # log level trace=0, debug=1, info=2, warn=3, error=4, fatal=5

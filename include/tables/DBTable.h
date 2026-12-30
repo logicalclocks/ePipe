@@ -26,6 +26,7 @@
 #include <memory>
 #include "boost/optional.hpp"
 #include "DBTableBase.h"
+#include "Lease.h"
 
 typedef NdbRecAttr** Row;
 typedef boost::unordered_map<int, Row> UIRowMap;
@@ -90,6 +91,7 @@ protected:
   NdbRecAttr** getColumnValues(NdbOperation* op);
   void start(Ndb* connection);
   void start(Ndb* connection, boost::optional<Int64> partitionId);
+  // Commits what was defined since start, when this process holds the lease of its service, and exits otherwise.
   void end();
 
   TableRow doRead(Ndb* connection, Any any);
@@ -243,6 +245,9 @@ template<typename TableRow>
 void DBTable<TableRow>::end() {
   TransactionGuard guard(this);
   try{
+    if (Lease::get() != nullptr) {
+      Lease::get()->check(mCurrentTransaction);
+    }
     executeTransaction(mCurrentTransaction, NdbTransaction::Commit);
     close();
   }catch(NdbTupleDidNotExist& e){

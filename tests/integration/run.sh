@@ -4,40 +4,24 @@
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
-: "${RONDB_DIR:?set RONDB_DIR to an extracted RonDB release tarball}"
-: "${HOPS_SCHEMA_DIR:?set HOPS_SCHEMA_DIR to the schema/ directory of hops-metadata-dal-impl-ndb-enterprise}"
-: "${HOPSWORKS_DDL:?set HOPSWORKS_DDL to V4.0.0__initial_tables.sql from hopsworks-ee}"
-EPIPE=${EPIPE:-$HERE/../../build/ePipe}
-WORK=${WORK:-$HERE/work}
-PORT=${PORT:-41186}
-MGM_PORT=$PORT
-NDBD_PORT=$((PORT + 1))
-MYSQL_PORT=$((PORT + 2))
-STUB_PORT=$((PORT + 3))
+source "$HERE/cluster.sh"
 METRICS_PORT=$((PORT + 4))
 BUSY_PORT=$((PORT + 5))
-CS=127.0.0.1:$MGM_PORT
 # The HopsFS file system seed.sql writes, and another one.
 BP1=BP-1-127.0.0.1-1700000000000
 BP2=BP-2-127.0.0.1-1700000000001
 BP2_STORAGE_INFO="X'14FFFFFFC9140000038F16094349442D6974657374150000018BCFE56800161C42502D322D3132372E302E302E312D3137303030303030303030303116094E414D455F4E4F4445'"
 
-rm -rf "$WORK"
-mkdir -p "$WORK"/{mgmd,ndbd,mysqld,logs}
 FAILED=0
 EPIPE_PID=""
 STUB_PID=""
 BUSY_PID=""
 
-sql() { "$RONDB_DIR/bin/mysql" -uroot -h127.0.0.1 -P"$MYSQL_PORT" "$@"; }
-
 cleanup() {
   [ -n "$EPIPE_PID" ] && kill "$EPIPE_PID" 2>/dev/null || true
   [ -n "$STUB_PID" ] && kill "$STUB_PID" 2>/dev/null || true
   [ -n "$BUSY_PID" ] && kill "$BUSY_PID" 2>/dev/null || true
-  [ -f "$WORK/mysqld/mysqld.pid" ] && kill "$(cat "$WORK/mysqld/mysqld.pid")" 2>/dev/null || true
-  sleep 3
-  "$RONDB_DIR/bin/ndb_mgm" -c "$CS" -e shutdown >/dev/null 2>&1 || true
+  stop_cluster
 }
 trap cleanup EXIT
 
@@ -142,14 +126,19 @@ print(m.get("projects", {}).get("mappings", {}).get("_meta", {}).get("epipe", {}
     "http://127.0.0.1:$STUB_PORT/projects/_mapping"
 }
 
-# Creates the stub's projects index if it is missing and replaces the _meta of its mapping.
+# Creates the stub's projects index if it is missing and replaces the _meta of its mapping, in which INDEX_UUID stands
+# for the index's own.
 set_meta() {
-  python3 -I -c 'import sys, urllib.request
-for path, body in (("/projects", b""), ("/projects/_mapping", sys.argv[2].encode())):
+  python3 -I -c 'import json, sys, urllib.request
+def put(path, body):
     try:
-        urllib.request.urlopen(urllib.request.Request(sys.argv[1] + path, data=body, method="PUT"))
+        urllib.request.urlopen(urllib.request.Request(sys.argv[1] + path, data=body.encode(), method="PUT"))
     except urllib.error.HTTPError:
-        pass' "http://127.0.0.1:$STUB_PORT" "{\"_meta\": $1}"
+        pass
+put("/projects", "")
+index = json.load(urllib.request.urlopen(sys.argv[1] + "/projects"))["projects"]
+put("/projects/_mapping", sys.argv[2].replace("INDEX_UUID", index["settings"]["index"]["uuid"]))' \
+    "http://127.0.0.1:$STUB_PORT" "{\"_meta\": $1}"
 }
 
 # The method and path of each index operation since index.jsonl was emptied.
@@ -184,73 +173,7 @@ stop_epipe() {
   EPIPE_PID=""
 }
 
-echo "== Starting RonDB $("$RONDB_DIR/bin/ndb_mgmd" --version | head -1)"
-cat > "$WORK/config.ini" <<EOF
-[ndbd default]
-NoOfReplicas=1
-AutomaticMemoryConfig=0
-DataMemory=700M
-DiskPageBufferMemory=64M
-SharedGlobalMemory=300M
-TransactionMemory=200M
-RedoBuffer=32M
-MaxNoOfTables=2048
-MaxNoOfAttributes=40000
-MaxNoOfOrderedIndexes=2048
-MaxNoOfUniqueHashIndexes=1024
-MaxNoOfTriggers=8000
-MaxDMLOperationsPerTransaction=12000
-NumCPUs=4
-ServerPort=$NDBD_PORT
-# Tolerate a loaded build machine instead of shutting the node down.
-TimeBetweenWatchDogCheck=30000
-HeartbeatIntervalDbApi=5000
-[ndb_mgmd]
-NodeId=65
-HostName=127.0.0.1
-PortNumber=$MGM_PORT
-DataDir=$WORK/mgmd
-[ndbd]
-NodeId=1
-HostName=127.0.0.1
-DataDir=$WORK/ndbd
-[mysqld]
-NodeId=67
-HostName=127.0.0.1
-[api]
-[api]
-EOF
-cat > "$WORK/my.cnf" <<EOF
-[mysqld]
-ndbcluster
-ndb-connectstring=$CS
-port=$MYSQL_PORT
-bind-address=127.0.0.1
-socket=$WORK/mysqld/mysql.sock
-datadir=$WORK/mysqld/data
-basedir=$RONDB_DIR
-log-error=$WORK/mysqld/mysqld.err
-pid-file=$WORK/mysqld/mysqld.pid
-default-storage-engine=ndbcluster
-log_bin_trust_function_creators=1
-mysqlx=0
-performance_schema=0
-EOF
-"$RONDB_DIR/bin/ndb_mgmd" -f "$WORK/config.ini" --configdir="$WORK/mgmd" --initial --ndb-nodeid=65
-sleep 2
-"$RONDB_DIR/bin/ndbmtd" --ndb-connectstring="$CS" --ndb-nodeid=1 --initial
-"$RONDB_DIR/bin/mysqld" --defaults-file="$WORK/my.cnf" --initialize-insecure
-"$RONDB_DIR/bin/ndb_waiter" -c "$CS" --timeout=300 >/dev/null
-"$RONDB_DIR/bin/mysqld" --defaults-file="$WORK/my.cnf" --daemonize >/dev/null
-for _ in $(seq 1 60); do sql -e "select 1" >/dev/null 2>&1 && break; sleep 2; done
-
-echo "== Loading schemas"
-sql -e "create database hops; create database hopsworks"
-for f in $(grep -o '[a-z0-9_.-]*\.sql' "$HOPS_SCHEMA_DIR/create-tables.sh"); do
-  sql hops < "$HOPS_SCHEMA_DIR/$f" > /dev/null
-done
-sql hopsworks < "$HOPSWORKS_DDL" > /dev/null
-sql < "$HERE/seed.sql"
+start_cluster
 
 python3 -I "$HERE/bulk_stub.py" "$STUB_PORT" "$WORK/bulk.jsonl" "$WORK/index.jsonl" &
 STUB_PID=$!
@@ -263,7 +186,7 @@ echo "== Scenario fs: hdfs_metadata_log and ops_log"
 # and an EPIPE_ variable of the kind Kubernetes sets for a Service, which ePipe must ignore.
 export EPIPE_PASSWORD=s3cret EPIPE_METRICS_SERVICE_HOST=10.0.0.1
 # Already current, so the log tests see only what the logs make ePipe write.
-set_meta "{\"epipe\": {\"hopsfs_block_pool\": \"$BP1\", \"documents\": 6}}"
+set_meta "{\"epipe\": {\"hopsfs_block_pool\": \"$BP1\", \"documents\": 6, \"index_uuid\": \"INDEX_UUID\"}}"
 start_epipe fs "hopsworks = true" "fs_mutations_tu = 500" "fs_mutations_tu = 5" "fs_mutations_tu = 2" \
   "elastic_addr = localhost:$STUB_PORT" "username = epipe" "log_dir =" "hivecleaner = false"
 unset EPIPE_PASSWORD EPIPE_METRICS_SERVICE_HOST
@@ -382,6 +305,11 @@ else
   echo "FAIL the index created without the fields ePipe writes: $(head -c 600 "$WORK/index.jsonl")"; FAILED=1
 fi
 python3 -I "$HERE/check.py" upgrade "$WORK/bulk.jsonl" || FAILED=1
+# As an instance leaves it that lost its lease just before it marked the index it had rebuilt.
+set_meta "{\"epipe\": {\"hopsfs_block_pool\": \"$BP2\", \"documents\": 6, \"index_uuid\": \"another\"}}"
+start_epipe late-mark "hopsworks = true" "fs_mutations_tu = 500" "fs_mutations_tu = 5" "fs_mutations_tu = 2"
+stop_epipe
+expect_log late-mark "Rebuilding index projects from HopsFS block pool $BP2" "an index with the mark of another index rebuilt"
 python3 -I -c 'import sys, urllib.request
 urllib.request.urlopen(urllib.request.Request(sys.argv[1], method="DELETE"))' "http://127.0.0.1:$STUB_PORT/projects"
 : > "$WORK/index.jsonl"
@@ -733,11 +661,17 @@ sleep 5
 "$RONDB_DIR/bin/ndb_waiter" -c "$CS" --timeout=300 >/dev/null
 wait_exit initial "the event ePipe defined on it is gone after a cluster failure: RonDB was initially restarted" \
   "ePipe saw the initial restart and exited"
-expect_exit initial-empty "RonDB holds no HopsFS file system, while index projects was built from HopsFS block pool $BP2" \
-  "ePipe exits on a RonDB that lost its data" "hopsworks = true"
+start_epipe initial-empty "hopsworks = true"
+expect_log initial-empty "Waits for the lease of search in RonDB" "ePipe waits on a RonDB that holds no table"
+stop_epipe
 # Unique indexes are rebuilt after the data, as ndb_restore requires.
 restore() { "$RONDB_DIR/bin/ndb_restore" -c "$CS" -n 1 -b 1 --backup-path="$WORK/backup-1" "$@" >> "$WORK/logs/restore.out" 2>&1; }
-{ restore -m -r --disable-indexes && restore --rebuild-indexes; } || { echo "FAIL ndb_restore, see $WORK/logs/restore.out"; FAILED=1; }
+restore -m -r --include-tables=hopsworks.epipe_lease || { echo "FAIL ndb_restore of the lease"; FAILED=1; }
+expect_exit initial-lease "RonDB holds no HopsFS file system, while index projects was built from HopsFS block pool $BP2" \
+  "ePipe exits on a RonDB that lost HopsFS's data" "hopsworks = true"
+{ restore -m -r --disable-indexes --no-restore-disk-objects --exclude-tables=hopsworks.epipe_lease \
+  && restore --rebuild-indexes --exclude-tables=hopsworks.epipe_lease; } \
+  || { echo "FAIL ndb_restore, see $WORK/logs/restore.out"; FAILED=1; }
 start_epipe restored "hopsworks = true" "fs_mutations_tu = 100" "fs_mutations_tu = 10" "fs_mutations_tu = 2"
 sql_retry -e "SET GLOBAL ndb_metadata_sync = ON"
 sql_retry hops -e "INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name) VALUES (4, 1003, 300, -1, -1, '-1', 2, 4, 4, 'f1003.csv');"

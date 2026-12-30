@@ -22,6 +22,7 @@
 
 #include "common.h"
 #include "Utils.h"
+#include "Lease.h"
 #include <boost/beast/core.hpp>
 #include <boost/beast/http.hpp>
 #include <boost/beast/version.hpp>
@@ -282,6 +283,11 @@ private:
     if (!data.empty()) {
       req.body() = data;
       req.prepare_payload();
+    }
+    // Connecting may have taken a minute, in which another instance can have taken over.
+    Lease::Sending sending;
+    if (!sending) {
+      throw std::runtime_error("not sent, as the lease of this instance is not confirmed");
     }
     within(ioc, stream, EXCHANGE_LIMIT, [&](auto done) { http::async_write(stream, req, done); });
 

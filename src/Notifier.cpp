@@ -30,7 +30,8 @@ Notifier::Notifier(const char* connection_string, const char* database_name,
         const int elastic_batch_size, const int elastic_issue_time,
         const int lru_cap,
         const bool stats, Barrier barrier, const bool reindex, const std::string metricsServer,
-        const int elastic_concurrency, const int max_pending_events, const int eventbuffer_max_mb)
+        const int elastic_concurrency, const int max_pending_events, const int eventbuffer_max_mb,
+        const std::string instance)
 : ClusterConnectionBase(connection_string, database_name, meta_database_name), 
     mMutationsTU(mutations_tu),
     mPollMaxTimeToWait(poll_maxTimeToWait),  mElasticClientConfig(elastic_client_config), mHopsworksEnabled(hopsworks),
@@ -39,16 +40,19 @@ Notifier::Notifier(const char* connection_string, const char* database_name,
     mLRUCap(lru_cap),
     mStats(stats), mBarrier(barrier), mReindex(reindex), mMetricsServer(metricsServer),
     mElasticConcurrency(std::max(1, elastic_concurrency)), mMaxPendingEvents(std::max(1, max_pending_events)),
-    mEventBufferMaxMB(eventbuffer_max_mb) {
+    mEventBufferMaxMB(eventbuffer_max_mb),
+    mLease(new Lease([this]() { return create_ndb_connection(mMetaDatabaseName); }, "search", instance, "", LeaseTimes())) {
   setup();
 }
 
 void Notifier::start() {
   LOG_INFO("ePipe starting...");
-  // Up first: Kubernetes probes it while ePipe waits for HopsFS or rebuilds the index.
+  // Up first: Kubernetes probes it while ePipe stands by, waits for HopsFS or rebuilds the index.
   if (mStats) {
     mHttpServerThread = boost::thread(&HttpServer::run, mHttpServer);
   }
+
+  mLease->acquire();
 
   if (mMutationsTU.isEnabled() || mHopsworksEnabled) {
     matchIndexToDatabase();
@@ -197,7 +201,7 @@ void Notifier::setup() {
   }
 
   if(mStats) {
-    std::vector<MetricsProvider*> providers;
+    std::vector<MetricsProvider*> providers = {mLease};
     if(mMutationsTU.isEnabled()){
       providers.push_back(mProjectsElasticSearch);
     }
