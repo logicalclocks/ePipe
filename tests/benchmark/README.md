@@ -10,7 +10,8 @@ A probe measures that search latency directly.
 | File | Runs on | Does |
 |------|---------|------|
 | `bench.py` | a pod with Python and PyMySQL | writes log rows and times them (`ladder`, `burst`), times rows a HopsFS client writes (`watch`), probes search latency (`probe`, `--probe-every`), copies the `projects` index with N shards (`mkindex`) |
-| `CreateFiles.java` | the namenode pod | creates empty files through the HopsFS client with N threads |
+| `CreateFiles.java` | the namenode pod | creates empty files through the HopsFS client with N threads, in one directory or in several in turn |
+| `events_bench.py` | a pod with Python, PyMySQL and confluent-kafka | the file events: writes `hdfs_event_log` rows and times their events in Kafka |
 | `deploy_bench.py` | the workstation | runs ePipe as the Deployment `epipe-bench`, a copy of the chart's with its own `config.ini` |
 | `sample.sh` | the workstation | samples the cgroup CPU and memory counters of ePipe, ndbmtd, mysqld and OpenSearch |
 | `resources.py` | the workstation | averages those samples over an experiment's window |
@@ -68,6 +69,33 @@ that does not.
 
 `recovery.sh <rows> <dataset inode> <dir inode>` stops `epipe-bench`, writes the rows, starts it and
 reports the drain time, the drain rate, the pod's memory peak and its restarts.
+
+## File events
+
+`events_bench.py` measures the service `events`. The latency of an event is the time from the commit of its
+`hdfs_event_log` row until a consumer in the same pod has it. Every run counts the events that are missing,
+come twice, or come out of order within a file.
+
+It needs a project with two datasets and a rule on one of them, `/root/my.cnf` as above with a user that writes
+`hops.hdfs_event_log`, and in `/certs` the Kafka certificate of a member of the project.
+
+```
+B="python3 /root/events_bench.py"
+R="--topic <project>_file_events --dataset-inode <dataset inode> --path /Projects/<project>/<dataset>"
+$B ladder $R --rates 100,1000,10000,30000 --seconds 10
+$B burst  $R --rows 300000
+$B steady $R --rate 200 --seconds 60       # stop an instance meanwhile: longest_pause_s
+$B watch  $R --seconds 60                  # create files through HopsFS meanwhile
+```
+
+The time to work off a backlog: stop ePipe, write rows with `burst --no-wait`, start ePipe, and count the rows
+that are left in `hdfs_event_log`.
+
+What a rule costs a HopsFS client: the same files in turn in the dataset with the rule and in the one without.
+
+```
+CreateFiles.java /Projects/<project>/<with rule>/c,/Projects/<project>/<without>/c 2000 16 f 4
+```
 
 ## Clean up
 

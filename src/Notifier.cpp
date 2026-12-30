@@ -170,9 +170,9 @@ void Notifier::setup() {
   if (mMutationsTU.isEnabled()) {
     Admission* admission = new Admission(mMaxPendingEvents);
     Admission::registerFor(LogType::FSLOG, admission);
-    mFsMutationsTableTailer = new FsMutationsTableTailer(create_event_ndb_connection(mDatabaseName),
+    mFsMutationsTableTailer = new FsMutationsTableTailer(create_event_ndb_connection(mDatabaseName, mEventBufferMaxMB),
         mPollMaxTimeToWait, mBarrier, CatchUpConf{create_ndb_connection(mDatabaseName), admission,
-        static_cast<size_t>(mMaxPendingEvents / 2), [this]() { return create_event_ndb_connection(mDatabaseName); }, logFollowed});
+        static_cast<size_t>(mMaxPendingEvents / 2), [this]() { return create_event_ndb_connection(mDatabaseName, mEventBufferMaxMB); }, logFollowed});
 
     MConn* mutations_connections = new MConn[mMutationsTU.mNumReaders];
     for (int i = 0; i < mMutationsTU.mNumReaders; i++) {
@@ -193,9 +193,9 @@ void Notifier::setup() {
     int capacity = std::max(1000, mMaxPendingEvents / 10);
     Admission* admission = new Admission(capacity);
     Admission::registerFor(LogType::HOPSWORKSLOG, admission);
-    mhopsworksOpsLogTailer = new HopsworksOpsLogTailer(create_event_ndb_connection(mMetaDatabaseName),
+    mhopsworksOpsLogTailer = new HopsworksOpsLogTailer(create_event_ndb_connection(mMetaDatabaseName, mEventBufferMaxMB),
         mPollMaxTimeToWait, mBarrier, CatchUpConf{create_ndb_connection(mMetaDatabaseName), admission,
-        static_cast<size_t>(capacity / 2), [this]() { return create_event_ndb_connection(mMetaDatabaseName); }, logFollowed},
+        static_cast<size_t>(capacity / 2), [this]() { return create_event_ndb_connection(mMetaDatabaseName, mEventBufferMaxMB); }, logFollowed},
         mProjectsElasticSearch, mLRUCap, mElasticSearchIndex,
         [this](Int64 datasetInodeId) { indexDataset(datasetInodeId); });
   }
@@ -233,12 +233,6 @@ void Notifier::indexDataset(Int64 datasetInodeId) {
   int files = mSubtreeWalker->walk(hops.get(), inodes, datasetInodeId, datasetInodeId);
   LOG_INFO("Dataset " << dataset.mName << " [" << datasetInodeId << "] indexed with the " << files
            << " files/directories already in it in " << getTimeDiffInMilliseconds(start, getCurrentTime()) << " msec");
-}
-
-Ndb* Notifier::create_event_ndb_connection(const char* database) {
-  Ndb* ndb = create_ndb_connection(database);
-  ndb->set_eventbuf_max_alloc(static_cast<Uint64>(mEventBufferMaxMB) * 1024 * 1024);
-  return ndb;
 }
 
 void Notifier::connectionCheck(){

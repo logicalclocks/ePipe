@@ -1,4 +1,5 @@
-# A throwaway single-node RonDB cluster with the schemas of HopsFS and Hopsworks, for run.sh and lease.sh to source.
+# A throwaway single-node RonDB cluster with the schemas of HopsFS and Hopsworks, and helpers for scenarios with several
+# instances of ePipe, for the tests to source.
 # See README.md for the inputs.
 : "${RONDB_DIR:?set RONDB_DIR to an extracted RonDB release tarball}"
 : "${HOPS_SCHEMA_DIR:?set HOPS_SCHEMA_DIR to the schema/ directory of hops-metadata-dal-impl-ndb-enterprise}"
@@ -11,6 +12,7 @@ NDBD_PORT=$((PORT + 1))
 MYSQL_PORT=$((PORT + 2))
 STUB_PORT=$((PORT + 3))
 CS=127.0.0.1:$MGM_PORT
+EPIPE_LIBS=$RONDB_DIR/lib${KAFKA_LIB_DIR:+:$KAFKA_LIB_DIR}
 
 rm -rf "$WORK"
 mkdir -p "$WORK"/{mgmd,ndbd,mysqld,logs}
@@ -94,4 +96,34 @@ stop_cluster() {
   [ -f "$WORK/mysqld/mysqld.pid" ] && kill "$(cat "$WORK/mysqld/mysqld.pid")" 2>/dev/null || true
   sleep 3
   "$RONDB_DIR/bin/ndb_mgm" -c "$CS" -e shutdown >/dev/null 2>&1 || true
+}
+
+FAILED=0
+# The processes of the instances, by name.
+declare -A PIDS=()
+
+pass() { echo "PASS $1"; }
+fail() { echo "FAIL $1"; FAILED=1; }
+check() { local what=$1; shift; if "$@"; then pass "$what"; else fail "$what"; fi; }
+# Not the time of day, which can be set while the test runs.
+now_ms() { local up; read -r up _ < /proc/uptime; echo "${up/./}0"; }
+
+signal() { kill -"$2" "${PIDS[$1]}"; }
+# Waits for an instance that was told to stop, and gives its exit code.
+gone() {
+  local rc=0
+  wait "${PIDS[$1]}" 2>/dev/null || rc=$?
+  unset "PIDS[$1]"
+  echo "$rc" > "$WORK/exit-$1"
+}
+
+# Passes when the command succeeds within the time, and says how long it took.
+within() {
+  local ms=$1 what=$2 from; shift 2
+  from=$(now_ms)
+  while ! "$@"; do
+    if [ $(($(now_ms) - from)) -gt "$ms" ]; then fail "$what: not within $ms ms"; return 0; fi
+    sleep 0.1
+  done
+  pass "$what, after $(($(now_ms) - from)) ms"
 }

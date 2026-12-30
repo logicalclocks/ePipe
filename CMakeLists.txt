@@ -29,6 +29,8 @@ include_directories(${NDB_DIR}/include ${NDB_DIR}/include/storage/ndb ${NDB_DIR}
 
 find_library(NDBCLIENT_LIB rondbclient PATHS ${NDB_DIR}/lib NO_DEFAULT_PATH REQUIRED)
 
+find_library(RDKAFKA_LIB rdkafka REQUIRED)
+
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wall -Wextra -Werror -Wformat-security -Woverloaded-virtual -Wno-unused-variable -Wno-unused-parameter -Wno-unused-but-set-variable -Wno-strict-aliasing -Wno-switch -O3 -DDBUG_OFF")
 
 file(GLOB SOURCE ${CMAKE_SOURCE_DIR}/src/*.cpp)
@@ -38,4 +40,4 @@ add_executable(ePipe ${SOURCE})
 # The release tarball ships librondbclient in lib/, next to bin/.
 set_target_properties(ePipe PROPERTIES BUILD_RPATH "$ORIGIN/../lib")
 
-target_link_libraries(ePipe ${Boost_LIBRARIES} ${NDBCLIENT_LIB} pthread OpenSSL::SSL)
+target_link_libraries(ePipe ${Boost_LIBRARIES} ${NDBCLIENT_LIB} ${RDKAFKA_LIB} pthread OpenSSL::SSL)

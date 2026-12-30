@@ -23,17 +23,6 @@
 std::atomic<Lease*> Lease::sLease(nullptr);
 
 namespace {
-struct Transaction {
-  explicit Transaction(NdbTransaction* transaction) : mTransaction(transaction) {
-  }
-  ~Transaction() {
-    mTransaction->close();
-  }
-  Transaction(const Transaction&) = delete;
-  Transaction& operator=(const Transaction&) = delete;
-  NdbTransaction* const mTransaction;
-};
-
 void sleepMs(Int64 ms) {
   boost::this_thread::sleep(boost::posix_time::milliseconds(std::max<Int64>(ms, 0)));
 }
@@ -256,6 +245,9 @@ void Lease::lost(const LeaseRow& row) {
   while (mStopped) {
     // This process gave the lease away and is about to exit.
     sleepMs(1000);
+  }
+  if (mBeforeExit) {
+    mBeforeExit();
   }
   LOG_FATAL("Instance " << mInstance << " lost the lease of " << mService << " (term " << mTerm << ") to "
             << (row.mHolder.empty() ? "nobody" : row.mHolder) << " (term " << row.mTerm

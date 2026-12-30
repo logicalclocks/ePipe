@@ -10,8 +10,6 @@ PART=${1:-all}
 # RonDB's default. RonDB drops a client it has not heard from for four times this long, and with it the client's locks.
 API_HEARTBEAT=1500
 source "$HERE/cluster.sh"
-FAILED=0
-declare -A PIDS=()
 STUB_PID=""
 WRITER_PID=""
 
@@ -23,12 +21,6 @@ cleanup() {
   stop_cluster
 }
 trap cleanup EXIT
-
-pass() { echo "PASS $1"; }
-fail() { echo "FAIL $1"; FAILED=1; }
-check() { local what=$1; shift; if "$@"; then pass "$what"; else fail "$what"; fi; }
-# Not the time of day, which can be set while the test runs.
-now_ms() { local up; read -r up _ < /proc/uptime; echo "${up/./}0"; }
 
 metrics_port() { echo $((PORT + 4 + $(printf '%d' "'$1") - $(printf '%d' "'a"))); }
 
@@ -55,34 +47,14 @@ ewait_time = 50
 stats = true
 metricsServer = 127.0.0.1:$(metrics_port "$name")
 EOF
-  LD_LIBRARY_PATH="$RONDB_DIR/lib" "$EPIPE" -c "$WORK/$name.ini" >> "$WORK/logs/$name.out" 2>&1 &
+  LD_LIBRARY_PATH="$EPIPE_LIBS" "$EPIPE" -c "$WORK/$name.ini" >> "$WORK/logs/$name.out" 2>&1 &
   PIDS[$name]=$!
-}
-
-signal() { kill -"$2" "${PIDS[$1]}"; }
-# Waits for an instance that was told to stop, and gives its exit code.
-gone() {
-  local rc=0
-  wait "${PIDS[$1]}" 2>/dev/null || rc=$?
-  unset "PIDS[$1]"
-  echo "$rc" > "$WORK/exit-$1"
 }
 
 metric() { curl -s -m 1 "http://127.0.0.1:$(metrics_port "$1")/metrics" 2>/dev/null | sed -n "s/^$2{service=\"search\"} //p"; }
 active() { [ "$(metric "$1" epipe_active)" = 1 ]; }
 candidate_ready() { [ "$(metric "$1" epipe_candidate_ready)" = 1 ]; }
 holder() { sql -N hopsworks -e "select ifnull(holder, '') from epipe_lease where service = 'search'" 2>/dev/null; }
-
-# Passes when the command succeeds within the time, and says how long it took.
-within() {
-  local ms=$1 what=$2 from; shift 2
-  from=$(now_ms)
-  while ! "$@"; do
-    if [ $(($(now_ms) - from)) -gt "$ms" ]; then fail "$what: not within $ms ms"; return 0; fi
-    sleep 0.1
-  done
-  pass "$what, after $(($(now_ms) - from)) ms"
-}
 
 # Changes one of 100 files every few ms, each change with its log row in one transaction.
 write_changes() {

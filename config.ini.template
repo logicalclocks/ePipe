@@ -13,6 +13,12 @@ poll_maxTimeToWait = 2000
 # one instance at a time does the work and the others stand by; no two running instances may have the same name
 # (default: the host's name)
 # instance =
+
+# what this process does: search keeps the search index in OpenSearch, events publishes file events to Kafka
+service = search
+# time in ms an instance works for both services before it leaves events to one that stands by
+balance_time = 300000
+
 lru_cap = 10000
 
 # log level trace=0, debug=1, info=2, warn=3, error=4, fatal=5
@@ -63,6 +69,14 @@ ssl_enabled = false
 ca_path =
 username =
 password =
+
+# Kafka configuration, for service = events
+# kafka_brokers = 127.0.0.1:9092
+# PEM files; TLS is on when the CA is given
+# kafka_check_hostname = true
+# kafka_ca_path =
+# kafka_cert_path =
+# kafka_key_path =
 
 # Metrics Server
 stats = true

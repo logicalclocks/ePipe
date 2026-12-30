@@ -37,6 +37,16 @@ Ndb* ClusterConnectionBase::create_ndb_connection(const char* database) {
   return ndb;
 }
 
+Ndb* ClusterConnectionBase::create_event_ndb_connection(const char* database, int eventBufferMaxMB) {
+  Ndb* ndb = create_ndb_connection(database);
+  ndb->set_eventbuf_max_alloc(static_cast<Uint64>(eventBufferMaxMB) * 1024 * 1024);
+  return ndb;
+}
+
+bool ClusterConnectionBase::isConnected() const {
+  return mClusterConnection->get_no_ready() > 0;
+}
+
 Ndb_cluster_connection* ClusterConnectionBase::connect_to_cluster(const char *connection_string) {
   Ndb_cluster_connection* c;
 
@@ -53,9 +63,14 @@ Ndb_cluster_connection* ClusterConnectionBase::connect_to_cluster(const char *co
 
   c->set_name("ePipe");
   
-  // Waits for RonDB however long it takes to come up: ePipe has nothing to do without it.
-  if (c->connect(-1, DELAY_BETWEEN_RETRIES, VERBOSE)) {
-    LOG_FATAL("Unable to connect to cluster.\n\n");
+  // Waits for RonDB however long it takes to come up, or to have a free API node slot: ePipe has
+  // nothing to do without it. 1 is an error that may pass.
+  int connected;
+  while ((connected = c->connect(5, DELAY_BETWEEN_RETRIES, VERBOSE)) == 1) {
+    LOG_WARN("Waiting to connect to RonDB: " << c->get_latest_error_msg());
+  }
+  if (connected != 0) {
+    LOG_FATAL("Unable to connect to RonDB: " << c->get_latest_error_msg());
   }
 
   while (c->wait_until_ready(WAIT_UNTIL_READY, WAIT_UNTIL_READY) < 0) {

@@ -17,6 +17,7 @@
  * Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
  */
 
+#include "EventService.h"
 #include "Notifier.h"
 #include <boost/algorithm/string/case_conv.hpp>
 #include <boost/program_options.hpp>
@@ -77,6 +78,9 @@ int main(int argc, char** argv) {
     int eventbuffer_max_mb = 128;
     // In Kubernetes the pod's name.
     std::string instance = hostName();
+    std::string service = "search";
+    KafkaConfig kafka;
+    int balance_time = LeaseTimes().mBalanceMs;
 
     int lru_cap = DEFAULT_MAX_CAPACITY;
     bool stats = true;
@@ -143,6 +147,18 @@ int main(int argc, char** argv) {
          "cap in MB on each RonDB event buffer; past it events are read from the log table instead")
         ("instance", po::value<std::string>(&instance)->default_value(instance),
          "name of this instance, which no other running instance has; one instance at a time does the work and the others stand by")
+        ("service", po::value<std::string>(&service)->default_value(service),
+         "what this process does: search keeps the search index in OpenSearch, events publishes file events to Kafka")
+        ("balance_time", po::value<int>(&balance_time)->default_value(balance_time),
+         "time in milliseconds an instance works for both services before it leaves events to one that stands by")
+        ("kafka_brokers", po::value<std::string>(&kafka.mBrokers),
+         "host:port of the Kafka brokers, comma separated")
+        ("kafka_check_hostname", po::value<bool>(&kafka.mCheckHostname)->default_value(true),
+         "Whether the certificate of a Kafka broker has to name the host that ePipe connects to")
+        ("kafka_ca_path", po::value<std::string>(&kafka.mCaPath),
+         "PEM file with the CA certificates that verify the brokers; TLS is on when it is given")
+        ("kafka_cert_path", po::value<std::string>(&kafka.mCertPath), "PEM file with ePipe's certificate for Kafka")
+        ("kafka_key_path", po::value<std::string>(&kafka.mKeyPath), "PEM file with the key of that certificate")
         ("lru_cap", po::value<int>(&lru_cap)->default_value(lru_cap), "LRU Cache max capacity")
         ("stats", po::value<bool>(&stats)->default_value(stats),
          "enable or disable the metrics server")
@@ -244,6 +260,10 @@ int main(int argc, char** argv) {
       {elastic_batch_size >= 1 && elastic_issue_time >= 1 && elastic_concurrency >= 1,
        "elastic_batch, ewait_time and elastic_concurrency are at least 1"},
       {!instance.empty() && instance.size() <= 253, "instance has 1 to 253 characters"},
+      {service == "search" || service == "events", "service is search or events"},
+      {service == "search" || !kafka.mBrokers.empty(), "events needs kafka_brokers"},
+      {kafka.mCertPath.empty() == kafka.mKeyPath.empty(), "kafka_cert_path and kafka_key_path go together"},
+      {balance_time >= 0, "balance_time is not negative"},
       {max_pending_events >= 1 && eventbuffer_max_mb >= 1, "max_pending_events and eventbuffer_max_mb are at least 1"},
       {mutations_tu.mWaitTime >= 0 && mutations_tu.mBatchSize >= 0 && mutations_tu.mNumReaders >= 0,
        "the three values of fs_mutations_tu are not negative"},
@@ -260,6 +280,17 @@ int main(int argc, char** argv) {
       LOG_ERROR(
           "you should provide at least connection, database, meta_database");
       return EXIT_FAILURE;
+    }
+
+    if (service == "events") {
+      LeaseTimes times;
+      times.mBalanceMs = balance_time;
+      kafka.mClientId = "epipe-" + instance;
+      EventService events(connection_string.c_str(), database_name.c_str(), meta_database_name.c_str(),
+                          {poll_maxTimeToWait, barrier, max_pending_events, eventbuffer_max_mb, stats, metricsServer,
+                           instance, times, kafka});
+      events.start();
+      return EXIT_SUCCESS;
     }
 
     HttpClientConfig config = {elastic_addr, sslEnabled, caPath, username,

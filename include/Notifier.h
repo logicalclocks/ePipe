@@ -86,9 +86,6 @@ private:
    * what to do, unless reindex is set, which rebuilds.
    */
   void matchIndexToDatabase();
-  // An Ndb for a tailer, with its event buffer capped: past the cap RonDB reports lost events,
-  // which a catch-up recovers, instead of growing the process without bound.
-  Ndb* create_event_ndb_connection(const char* database);
 
   Ndb * mTestConnection;
   boost::thread mConnectionChecker;

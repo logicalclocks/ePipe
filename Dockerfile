@@ -16,7 +16,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update -y \
  && apt-get install -y --no-install-recommends build-essential cmake ca-certificates curl \
       libboost-system-dev libboost-date-time-dev libboost-program-options-dev \
-      libboost-thread-dev libboost-log-dev rapidjson-dev libssl-dev \
+      libboost-thread-dev libboost-log-dev rapidjson-dev libssl-dev librdkafka-dev \
  && rm -rf /var/lib/apt/lists/*
 
 # Only the headers and librondbclient, not the OpenSSL the tarball bundles in lib/private:
@@ -50,7 +50,7 @@ RUN ./build.sh \
 FROM ubuntu:${UBUNTU_IMAGE}
 RUN apt-get update \
  && apt-get upgrade -y \
- && apt-get install -y --no-install-recommends libssl3t64 \
+ && apt-get install -y --no-install-recommends libssl3t64 librdkafka1 \
  && apt-get clean \
  && rm -rf /var/lib/apt/lists/*
 

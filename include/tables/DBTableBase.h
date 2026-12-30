@@ -100,6 +100,17 @@ private:
   StrVec mColumns;
 
 protected:
+  // Closes the transaction at the end of its scope, and so aborts one that is not committed.
+  struct Transaction {
+    explicit Transaction(NdbTransaction* transaction) : mTransaction(transaction) {
+    }
+    ~Transaction() {
+      mTransaction->close();
+    }
+    Transaction(const Transaction&) = delete;
+    Transaction& operator=(const Transaction&) = delete;
+    NdbTransaction* const mTransaction;
+  };
 
   // Throws NdbRetryableError for an error that clears once RonDB is back, and exits on any other.
   void ndbFail(const NdbError& error) const {

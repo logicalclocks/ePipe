@@ -1,6 +1,6 @@
 # Integration tests
 
-`run.sh` tests one instance of ePipe, and `lease.sh` several that take over from each other. `run.sh` starts a single-node RonDB cluster from a release tarball, loads the
+`run.sh` tests one instance of ePipe, `lease.sh` several that take over from each other, and `events.sh` the service that publishes file events. `run.sh` starts a single-node RonDB cluster from a release tarball, loads the
 schemas ePipe reads, and runs ePipe against them. An HTTP stub stands in for
 OpenSearch: it records the bulk requests ePipe sends and keeps the index and its mapping's `_meta`.
 
@@ -39,16 +39,36 @@ scenario the last document of each file is the current one, and no instance has 
 `lease.sh 1` runs the first five scenarios and `lease.sh 2` the others, each in under two minutes, so both can run at once with
 a `WORK` and `PORT` each.
 
+`events.sh` starts a cluster of its own and a Kafka broker in docker (`apache/kafka:4.1.0`, on the host's network), writes to
+`hdfs_event_log` as HopsFS does, and reads the topics with Kafka's console consumer. The scenarios in which files change
+all the time check that each change has its event and that the first copies of a file's events are in order.
+
+| Scenario | Checks |
+|----------|--------|
+| `types` | every kind of change, with the rules it matches; a move within a dataset, into another project, and from and to a place without events; a directory above a rule's; a Latin-1 name; rows without a rule |
+| `rule` | a change after its rule is stored is published, one after the rule is gone is not |
+| `overflow` | every partition of the topic gets one; one of a dataset without rules is dropped |
+| `refused` | a deleted topic does not hold up another, is not created again by ePipe, and its readers get an overflow once it is back |
+| `kafka` | the broker is paused for 20 s: the rows wait, and nothing is missing or out of order after it |
+| `takeover` | the active instance is killed, and the next one stopped |
+| `handover` | an instance that is stopped waits for Kafka's answers: no event comes twice |
+| `frozen` | an instance stopped with SIGSTOP exits when it wakes up after another took over |
+| `rondb` | all data nodes killed: the active instance exits, and an overflow goes to every partition of both topics |
+| `shared` | two pods with a process for each service: `events` moves to the second one and stays there, and comes back when that pod is gone |
+
+`events.sh 1` runs the first five and `events.sh 2` the others.
+
 ## Inputs
 
 | Variable | Value |
 |----------|-------|
 | `RONDB_DIR` | an extracted RonDB release, e.g. `rondb-26.10.3-linux-glibc2.28-x86_64` from `https://repo.hops.works/master/` |
 | `HOPS_SCHEMA_DIR` | `schema/` of `hops-metadata-dal-impl-ndb-enterprise` |
-| `HOPSWORKS_DDL` | `docker/migration/sql/ddl/V4.0.0__initial_tables.sql` of `hopsworks-ee`; `V*_file_events.sql` next to it adds the lease |
+| `HOPSWORKS_DDL` | `docker/migration/sql/ddl/V4.0.0__initial_tables.sql` of `hopsworks-ee`; `V*_file_events.sql` next to it adds the lease and the event rules |
 | `EPIPE` | the binary, default `build/ePipe` |
 | `WORK` | scratch directory, default `tests/integration/work` |
-| `PORT` | first of six consecutive ports, default 41186, and 42186 for `lease.sh` |
+| `KAFKA_LIB_DIR` | the directory of `librdkafka.so.1`, when it is not installed |
+| `PORT` | first of twelve consecutive ports, default 41186, 42186 for `lease.sh` and 43186 for `events.sh` |
 
 ## Run
 

@@ -57,7 +57,7 @@ start_epipe() {
   local name=$1
   write_ini "$@"
   : > "$WORK/bulk.jsonl"
-  LD_LIBRARY_PATH="$RONDB_DIR/lib" "$EPIPE" -c "$WORK/$name.ini" > "$WORK/logs/$name.out" 2>&1 &
+  LD_LIBRARY_PATH="$EPIPE_LIBS" "$EPIPE" -c "$WORK/$name.ini" > "$WORK/logs/$name.out" 2>&1 &
   EPIPE_PID=$!
   sleep 5
   kill -0 "$EPIPE_PID" || { echo "FAIL $name: ePipe exited at startup"; tail -20 "$WORK/logs/$name.out"; exit 1; }
@@ -78,7 +78,7 @@ expect_exit() {
   local name=$1 line=$2 what=$3; shift 3
   write_ini "$name" "$@"
   local rc=0
-  LD_LIBRARY_PATH="$RONDB_DIR/lib" timeout 120 "$EPIPE" -c "$WORK/$name.ini" > "$WORK/logs/$name.out" 2>&1 || rc=$?
+  LD_LIBRARY_PATH="$EPIPE_LIBS" timeout 120 "$EPIPE" -c "$WORK/$name.ini" > "$WORK/logs/$name.out" 2>&1 || rc=$?
   if [ "$rc" = 0 ] || [ "$rc" = 124 ]; then
     echo "FAIL $what: exit code $rc"; FAILED=1
   else

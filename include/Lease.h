@@ -67,6 +67,11 @@ public:
     return sLease;
   }
 
+  // What a process does before it exits because it lost the lease. To be set before acquire.
+  void beforeExit(std::function<void()> action) {
+    mBeforeExit = action;
+  }
+
   // Waits as a standby until this instance holds the lease, then keeps it on a thread of its own.
   void acquire();
 
@@ -110,6 +115,7 @@ private:
   // For handOver, which a signal calls for on another thread.
   std::unique_ptr<Ndb> mHandOverNdb;
   boost::thread mKeeper;
+  std::function<void()> mBeforeExit;
 
   // The table's definition, which mNdb keeps.
   std::atomic<const NdbDictionary::Table*> mTable;

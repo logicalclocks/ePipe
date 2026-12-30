@@ -9,9 +9,22 @@ Compatibility
 |-----------|---------|
 | RonDB (NDB API, `librondbclient`) | 26.10 |
 | HopsFS schema (`hops` database) | 3.4.3.x, from `hops-metadata-dal-impl-ndb-enterprise` |
-| Hopsworks schema (`hopsworks` database) | `project`, `dataset` and `ops_log` as in Hopsworks 4 and 5, `epipe_lease` as in Hopsworks 5.4 |
+| Hopsworks schema (`hopsworks` database) | `project`, `dataset` and `ops_log` as in Hopsworks 4 and 5, `epipe_lease` and `fs_event_rule` as in Hopsworks 5.4 |
+| Kafka, for file events | 3 or 4, through `librdkafka` 2.3 |
 
 File and app provenance are not supported: HopsFS dropped their tables (`hdfs_file_provenance_log`, `hdfs_file_provenance_xattrs_buffer`, `yarn_app_provenance_log`) in schema 3.2.0.14.
+
+Services
+========
+
+A process of ePipe does the work of one service, which `service` names:
+
+| `service` | Reads | Writes to |
+|-----------|-------|-----------|
+| `search` (default) | `hdfs_metadata_log`, `ops_log` | OpenSearch, for search in Hopsworks |
+| `events` | `hdfs_event_log` | Kafka, for programs that follow the changes of files |
+
+The next sections are about `search`, and [File events](#file-events) about `events`. Both follow their log tables in the same way (see [Delivery](#delivery)) and can run as [several instances](#several-instances).
 
 What is indexed
 ===============
@@ -82,7 +95,7 @@ Several instances
 
 One instance at a time does the work. Any number can run: the others stand by, and one of them takes over when the active one stops. A single instance works the same way, without anybody to take over from it.
 
-The row `search` of `hopsworks.epipe_lease` says which instance is active. Its holder raises `beat` all the time. An instance that sees it stand still takes the lease and raises `term`. Each instance times the others with its own clock, so the clocks need not agree.
+The rows `search` and `events` of `hopsworks.epipe_lease` say which instance is active for each service. Its holder raises `beat` all the time. An instance that sees it stand still takes the lease and raises `term`. Each instance times the others with its own clock, so the clocks need not agree.
 
 | | |
 |---|---|
@@ -93,11 +106,63 @@ The row `search` of `hopsworks.epipe_lease` says which instance is active. Its h
 | Restart under the same name | takes the lease at once |
 | Another instance has the lease | the former holder exits |
 
+A pod that runs a process for each service is one instance, with one name. When it is active for both services, another one stands by for `events` and 5 minutes (`balance_time`) have passed, it gives `events` to that one: with two pods, each does the work of one service and stands by for the other.
+
 A former holder does no harm when it wakes up: the lease is checked before each request to OpenSearch and in each transaction that deletes log rows. The row it was working on is still in the log, so the new holder handles it.
 
 Instances are told apart by `instance`, by default the host's name, which is the pod's name in Kubernetes. No two running instances may share one. An instance that stands by serves its metrics, follows no logs and sends nothing to OpenSearch. `epipe_active{service="search"}` is 1 on the active instance, and `epipe_candidate_ready{service="search"}` is 1 there while another is ready to take over.
 
 `epipe_lease` and its rows come from Hopsworks' database migration. ePipe waits while they are missing.
+
+File events
+===========
+
+HopsFS writes a row to `hdfs_event_log`, in the transaction of the change, for each change below a directory with file events on. ePipe publishes it to the topics of the rules in `hopsworks.fs_event_rule` that cover it, and deletes it once Kafka has all of its events. A row that no rule covers is deleted without an event.
+
+A rule covers a directory of a dataset with all below it, for some types of events, and with a suffix only the files whose name ends with that. The value of a record is an event, and its key the file's inode:
+
+```json
+{"version":1,"id":"28113-3","type":"created","project":"demo","dataset":"Resources","time":"2026-12-30T09:32:55.120Z","path":"/Projects/demo/Resources/invoices/a.pdf","is_dir":false,"size":48213,"inode":28113,"sequence":3,"user":"demo__meb10000","rules":["new-invoices"]}
+```
+
+| `type` | When |
+|--------|------|
+| `created` | a new file is closed, or a directory made |
+| `modified` | an append, truncate or concat is complete |
+| `deleted` | also for each file below a deleted directory, and for a file that another one replaces |
+| `moved_from`, `moved_to` | a pair for one move, with `new_path` and `old_path` when the file stays in its dataset. A moved directory is one pair, which rules with any suffix receive |
+| `attributes` | the owner, group or permissions changed |
+| `tagged` | an extended attribute changed |
+| `overflow` | changes in the dataset were left out, and its directories have to be listed again |
+
+`user` is missing when HopsFS made the change by itself.
+
+* The events of a file go to one partition, in the order of its changes. Kafka acknowledges each on all in-sync replicas.
+* Delivery is at least once. After a takeover or a restart, events that were on their way come again, with the same `id`. The first copy of each event is in order, so a consumer that skips an event whose `sequence` is not higher than the last one of that `inode` sees each event once.
+* While Kafka is away, rows wait in the log. Past `dfs.namenode.file-events.max-waiting` rows HopsFS leaves changes out and notes an overflow for their dataset, as a row with inode 0. ePipe sends an `overflow` for it to every partition of the dataset's topics. A consumer that receives one forgets the sequence numbers it has seen.
+* When Kafka refuses an event for good, as for a topic that was deleted, ePipe notes an overflow in its place. It tries to send that one every 10 s, for as long as the dataset has a rule. The events of other topics go on.
+* When all data nodes of RonDB were away at once, the last changes may be lost, and HopsFS may give the same sequence numbers again. ePipe notes an overflow for every dataset with rules, and exits to start again with an empty memory. After a restore from a backup, or when ePipe was down as well, this does the same:
+
+```sql
+INSERT INTO hops.hdfs_event_log (dataset_id, inode_id, logical_time, operation, path, is_dir, size, event_time)
+SELECT DISTINCT dataset_inode_id, 0, 0, 6, '', 0, 0, UNIX_TIMESTAMP() * 1000 FROM hopsworks.fs_event_rule
+ON DUPLICATE KEY UPDATE size = 0;
+```
+
+| Setting | |
+|---------|--|
+| `kafka_brokers` | `host:port` of the brokers, comma separated |
+| `kafka_check_hostname` | Whether a broker's certificate has to name the host that ePipe connects to, by default true |
+| `kafka_ca_path` | PEM file with the CA certificates of the brokers; without it there is no TLS |
+| `kafka_cert_path`, `kafka_key_path` | PEM files with ePipe's certificate and key. Its principal needs to write to the topics, with `IdempotentWrite` |
+
+| Metric | |
+|--------|--|
+| `epipe_events_pending_log_rows` | rows in memory |
+| `epipe_events_oldest_pending_seconds` | the age of the oldest of them |
+| `epipe_events_published_total`, `epipe_events_refused_total` | events that Kafka has taken, and refused |
+| `epipe_events_overflows_total`, `epipe_events_overflows_waiting` | overflows sent, and still to be sent |
+| `epipe_events_following_log` | 1 while ePipe follows the log's events |
 
 The index and the file system
 =============================
@@ -144,7 +209,7 @@ epipe-0.23.0/lib/librondbclient.so.7.0.0
 epipe-0.23.0/conf/config.ini.template
 ```
 
-`bin/epipe` finds `librondbclient` in `../lib`. It needs the system OpenSSL 3 at run time.
+`bin/epipe` finds `librondbclient` in `../lib`. It needs the system OpenSSL 3 and librdkafka at run time.
 
 **Interactive mode**
 
@@ -171,13 +236,14 @@ On Ubuntu 24.04:
 
 ```
 apt-get install build-essential cmake libboost-system-dev libboost-date-time-dev \
-  libboost-program-options-dev libboost-thread-dev libboost-log-dev rapidjson-dev libssl-dev
+  libboost-program-options-dev libboost-thread-dev libboost-log-dev rapidjson-dev libssl-dev librdkafka-dev
 ```
 
 * CMake 3.16 or higher
 * GCC with C++17
 * Boost 1.70 or higher
 * [RapidJson](http://rapidjson.org/) 1.1.0
+* librdkafka 1.9 or higher
 * RonDB 26.10, for the NDB API headers and `librondbclient`
 
 Untar RonDB in /usr/local/rondb:
@@ -213,9 +279,9 @@ A description of the allowed configuration parameters can be found in the config
 ./ePipe -d
 ```
 
-Each instance of ePipe takes one API node slot in the RonDB cluster.
+Each process of ePipe takes one API node slot in the RonDB cluster.
 
 How To Test
 ============
 
-`tests/integration/run.sh` runs ePipe, and `tests/integration/lease.sh` several instances of it, against a local RonDB cluster; see [tests/integration/README.md](tests/integration/README.md).
+`tests/integration/run.sh` runs ePipe, `tests/integration/lease.sh` several instances of it, and `tests/integration/events.sh` the service that publishes file events, against a local RonDB cluster; see [tests/integration/README.md](tests/integration/README.md).

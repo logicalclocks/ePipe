@@ -31,6 +31,11 @@ protected:
   const char* mDatabaseName;
   const char* mMetaDatabaseName;
   Ndb* create_ndb_connection(const char* database);
+  // An Ndb for a tailer, with its event buffer capped: past the cap RonDB reports lost events,
+  // which a catch-up recovers, instead of growing the process without bound.
+  Ndb* create_event_ndb_connection(const char* database, int eventBufferMaxMB);
+  // Whether any data node answers.
+  bool isConnected() const;
 
 private:
   Ndb_cluster_connection *mClusterConnection;
