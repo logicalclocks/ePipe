@@ -22,12 +22,13 @@
 
 std::atomic<bool> ElasticSearchBase::sRebuilding(false);
 std::atomic<int> ElasticSearchBase::sLogsNotFollowed(1);
+std::atomic<Uint64> ElasticSearchBase::sRejectedDocuments(0);
 
 ElasticSearchBase::ElasticSearchBase(const HttpClientConfig
 elastic_client_config, int time_to_wait_before_inserting, int bulk_size, int lanes,
 const bool statsEnabled, MovingCountersSet* const
 metricsCounters) : TimedRestBatcher(elastic_client_config,
-    time_to_wait_before_inserting, bulk_size, lanes), mRejectedDocuments(0), mStats
+    time_to_wait_before_inserting, bulk_size, lanes), mStats
     (statsEnabled), mCounters(metricsCounters), DEFAULT_TYPE("_doc") {
 }
 
@@ -108,7 +109,7 @@ std::string ElasticSearchBase::getMetrics(){
       out << "epipe_fs_pending_log_rows{log=\"" << log.second << "\"} " << admission->admitted() << std::endl;
     }
   }
-  out << "epipe_fs_rejected_documents_total " << mRejectedDocuments << std::endl;
+  out << "epipe_fs_rejected_documents_total " << sRejectedDocuments << std::endl;
   out << "epipe_fs_rebuilding " << (sRebuilding ? 1 : 0) << std::endl;
   out << "epipe_fs_following_logs " << (sLogsNotFollowed == 0 ? 1 : 0) << std::endl;
   boost::lock_guard<boost::mutex> guard(mCountersLock);

@@ -123,14 +123,6 @@ struct eBulk {
     mJSONLength += e.getJSON().length();
     mArrivalTimes.push_back(e.getArrivalTime());
     mLogHandlers.push_back(e.getLogHandler());
-    if(e.getLogHandler() != nullptr) {
-      if (mLogHandlerCounters.find(e.getLogHandler()->getType()) ==
-          mLogHandlerCounters.end()) {
-        mLogHandlerCounters[e.getLogHandler()->getType()] = 1;
-      } else {
-        mLogHandlerCounters[e.getLogHandler()->getType()] += 1;
-      }
-    }
   }
 
   std::string batchJSON(){
@@ -142,14 +134,6 @@ struct eBulk {
       out += "\n";
     }
     return out;
-  }
-
-  int getCount(LogType type){
-    if(mLogHandlerCounters.find(type) ==
-       mLogHandlerCounters.end()){
-      return 0;
-    }
-    return mLogHandlerCounters[type];
   }
 
   void sortArrivalTimes(){
@@ -203,7 +187,6 @@ struct eBulk {
 
 private:
   std::vector<ptime> mArrivalTimes;
-  boost::unordered_map<LogType, int> mLogHandlerCounters;
 
 };
 

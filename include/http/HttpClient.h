@@ -21,6 +21,7 @@
 #define EPIPE_HTTPCLIENT_H
 
 #include "common.h"
+#include "Utils.h"
 #include <boost/beast/core.hpp>
 #include <boost/beast/http.hpp>
 #include <boost/beast/version.hpp>
@@ -144,6 +145,7 @@ private:
   std::vector<HttpAddress> mEndpoints;
   HttpClientConfig mConfig;
   unsigned long mRoundRobinIndex;
+  boost::optional<ptime> mUnauthorizedSince;
 
   HttpAddress& getEndpoint(){
     return mEndpoints[mRoundRobinIndex];
@@ -177,13 +179,32 @@ private:
         }
       }
     }while(!response.mSuccess);
+    if (response.mCode == 429 || response.mCode >= 500) {
+      // The caller's next attempt goes to another server.
+      getAnotherEndpoint();
+    }
+    checkAuthorized(response);
     return response;
+  }
+
+  // OpenSearch answers 401 to everyone until it has loaded its accounts, so ePipe waits. After that the password has
+  // changed, and ePipe reads the new one when it starts again.
+  void checkAuthorized(const HttpResponse& response){
+    if (response.mCode != 401) {
+      mUnauthorizedSince = boost::none;
+    } else if (!mUnauthorizedSince) {
+      mUnauthorizedSince = Utils::getCurrentTime();
+    } else if (Utils::getTimeDiffInSeconds(*mUnauthorizedSince, Utils::getCurrentTime()) > UNAUTHORIZED_LIMIT_SECONDS) {
+      LOG_FATAL("OpenSearch has refused the password of user " << mConfig.mUserName << " for "
+                << UNAUTHORIZED_LIMIT_SECONDS << " seconds; ePipe exits to start with the current one");
+    }
   }
 
   // OpenSearch answers a bulk request within its own one minute timeout, or not at all.
   static constexpr std::chrono::seconds CONNECT_LIMIT{30};
   static constexpr std::chrono::seconds EXCHANGE_LIMIT{120};
   static constexpr std::chrono::seconds SHUTDOWN_LIMIT{5};
+  static constexpr int UNAUTHORIZED_LIMIT_SECONDS = 600;
 
   HttpResponse request(HttpAddress& endpoint, http::verb verb, const std::string& target, const std::string& data){
     LOG_INFO(verb << " "<< endpoint.mHost << target);

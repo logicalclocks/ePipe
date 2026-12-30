@@ -23,8 +23,8 @@ log_max_files=10
 barrier = 0
 
 
-# hopsworks
-hopsworks = false
+# index the projects and datasets of Hopsworks, and only the files in its datasets
+hopsworks = true
 
 # Watch Units, uncomment to enable
 

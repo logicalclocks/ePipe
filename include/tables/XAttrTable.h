@@ -220,7 +220,9 @@ private:
     rapidjson::Document doc;
     doc.Parse(getXAttrDoc(true).c_str());
     rapidjson::Document xattr(&doc.GetAllocator());
-    if (nestsAtMost(mValue, MAX_XATTR_JSON_DEPTH) && !xattr.Parse(mValue.c_str()).HasParseError()) {
+    // The parser stops at a zero byte, which no JSON text holds.
+    if (mValue.find('\0') == std::string::npos && nestsAtMost(mValue, MAX_XATTR_JSON_DEPTH)
+        && !xattr.Parse(mValue.c_str()).HasParseError()) {
       doc["doc"][XATTR_FIELD_NAME][mName.c_str()] = xattr.Move();
       rapidjson::StringBuffer sbDoc;
       rapidjson::Writer<rapidjson::StringBuffer> docWriter(sbDoc);
@@ -299,7 +301,7 @@ private:
       opWriter.StartObject();
       opWriter.EndObject();
     }else{
-      opWriter.String(mValue.c_str());
+      opWriter.String(mValue.data(), mValue.size());
     }
     opWriter.EndObject();
 

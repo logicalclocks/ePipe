@@ -86,6 +86,8 @@ private:
   void reset() {
     mCounters.clear();
     mAccumulators.clear();
+    // Present from the start, so an alert sees an ePipe that has processed nothing.
+    mCounters["num_processed_events"] = 0;
   }
 
   std::string getVar(std::string var) const{

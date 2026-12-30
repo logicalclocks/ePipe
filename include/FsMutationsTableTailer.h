@@ -33,6 +33,7 @@ public:
 private:
   virtual void handleEvent(NdbDictionary::Event::TableEvent eventType, FsMutationRow pre, FsMutationRow row);
   void barrierChanged();
+  void beforeSweep() override;
   void pushToQueue(FSpq* curr);
   CFSq* mQueue;
   FSpq* mCurrentPriorityQueue;

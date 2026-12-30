@@ -15,6 +15,7 @@ NDBD_PORT=$((PORT + 1))
 MYSQL_PORT=$((PORT + 2))
 STUB_PORT=$((PORT + 3))
 METRICS_PORT=$((PORT + 4))
+BUSY_PORT=$((PORT + 5))
 CS=127.0.0.1:$MGM_PORT
 # The HopsFS file system seed.sql writes, and another one.
 BP1=BP-1-127.0.0.1-1700000000000
@@ -26,12 +27,14 @@ mkdir -p "$WORK"/{mgmd,ndbd,mysqld,logs}
 FAILED=0
 EPIPE_PID=""
 STUB_PID=""
+BUSY_PID=""
 
 sql() { "$RONDB_DIR/bin/mysql" -uroot -h127.0.0.1 -P"$MYSQL_PORT" "$@"; }
 
 cleanup() {
   [ -n "$EPIPE_PID" ] && kill "$EPIPE_PID" 2>/dev/null || true
   [ -n "$STUB_PID" ] && kill "$STUB_PID" 2>/dev/null || true
+  [ -n "$BUSY_PID" ] && kill "$BUSY_PID" 2>/dev/null || true
   [ -f "$WORK/mysqld/mysqld.pid" ] && kill "$(cat "$WORK/mysqld/mysqld.pid")" 2>/dev/null || true
   sleep 3
   "$RONDB_DIR/bin/ndb_mgm" -c "$CS" -e shutdown >/dev/null 2>&1 || true
@@ -59,7 +62,7 @@ write_ini() {
     echo "log_level = 1"
     printf '%s\n' "$@" | grep -q '^log_dir' || echo "log_dir = $WORK/logs/$name"
     printf '%s\n' "$@" | grep -q '^elastic_addr' || echo "elastic_addr = 127.0.0.1:$STUB_PORT"
-    echo "ewait_time = 500"
+    printf '%s\n' "$@" | grep -q '^ewait_time' || echo "ewait_time = 500"
     printf '%s\n' "$@" | grep -q '^stats' || echo "stats = false"
     printf '%s\n' "$@"
   } > "$WORK/$name.ini"
@@ -196,6 +199,7 @@ MaxNoOfAttributes=40000
 MaxNoOfOrderedIndexes=2048
 MaxNoOfUniqueHashIndexes=1024
 MaxNoOfTriggers=8000
+MaxDMLOperationsPerTransaction=12000
 NumCPUs=4
 ServerPort=$NDBD_PORT
 # Tolerate a loaded build machine instead of shutting the node down.
@@ -250,6 +254,8 @@ sql < "$HERE/seed.sql"
 
 python3 -I "$HERE/bulk_stub.py" "$STUB_PORT" "$WORK/bulk.jsonl" "$WORK/index.jsonl" &
 STUB_PID=$!
+python3 -I "$HERE/bulk_stub.py" "$BUSY_PORT" &
+BUSY_PID=$!
 for _ in $(seq 1 60); do (exec 3<>"/dev/tcp/127.0.0.1/$STUB_PORT") 2>/dev/null && break; sleep 1; done
 
 echo "== Scenario fs: hdfs_metadata_log and ops_log"
@@ -321,20 +327,24 @@ wait_marker "$BP2" "the rebuilt index marked with the new file system"
 sleep 1
 stop_epipe
 expect_log reindex "Rebuilding index projects from HopsFS block pool $BP2 in place of block pool $BP1" "reindex = true rebuilds"
-if [ "$(index_ops)" = "DELETE /projects PUT /projects PUT /projects/_mapping" ]; then
+if [ "$(index_ops)" = "DELETE /projects PUT /projects PUT /projects/_mapping PUT /projects/_mapping" ]; then
   echo "PASS the index emptied, rebuilt and marked, in that order"
 else
   echo "FAIL index operations: $(cat "$WORK/index.jsonl")"; FAILED=1
 fi
 python3 -I "$HERE/check.py" reindex "$WORK/bulk.jsonl" || FAILED=1
 : > "$WORK/index.jsonl"
+touch "$WORK/no-route"
 start_epipe reindex-again "hopsworks = true" "reindex = true" "fs_mutations_tu = 500" "fs_mutations_tu = 5" "fs_mutations_tu = 2"
 stop_epipe
+if [ -e "$WORK/no-route" ]; then
+  echo "FAIL ePipe did not ask for the mapping"; FAILED=1
+fi
 expect_log reindex-again "Index projects was built from HopsFS block pool $BP2, which RonDB holds" "reindex = true left on"
 if [ -s "$WORK/index.jsonl" ]; then
   echo "FAIL the index rebuilt again: $(cat "$WORK/index.jsonl")"; FAILED=1
 else
-  echo "PASS an index built from the file system RonDB holds is not rebuilt"
+  echo "PASS an index built from the file system RonDB holds is not rebuilt, nor taken for missing when a proxy answers 404"
 fi
 
 echo "== Scenario upgrade: an index built by the previous ePipe, then an unmarked one"
@@ -352,7 +362,7 @@ sleep 1
 stop_epipe
 expect_log upgrade "Rebuilding index projects from HopsFS block pool $BP2: its documents are from another version of ePipe" \
   "an index with documents of the previous version rebuilt without reindex = true"
-if [ "$(index_ops)" = "DELETE /projects PUT /projects PUT /projects/_mapping" ] && [ "$(documents)" = 6 ]; then
+if [ "$(index_ops)" = "DELETE /projects PUT /projects PUT /projects/_mapping PUT /projects/_mapping" ] && [ "$(documents)" = 6 ]; then
   echo "PASS the index emptied, rebuilt and marked with documents 6"
 else
   echo "FAIL index operations: $(cat "$WORK/index.jsonl"), documents '$(documents)'"; FAILED=1
@@ -375,9 +385,16 @@ python3 -I "$HERE/check.py" upgrade "$WORK/bulk.jsonl" || FAILED=1
 python3 -I -c 'import sys, urllib.request
 urllib.request.urlopen(urllib.request.Request(sys.argv[1], method="DELETE"))' "http://127.0.0.1:$STUB_PORT/projects"
 : > "$WORK/index.jsonl"
+touch "$WORK/drop"
 start_epipe unmarked "hopsworks = true" "fs_mutations_tu = 500" "fs_mutations_tu = 5" "fs_mutations_tu = 2"
 wait_marker "$BP2" "a missing index rebuilt and marked"
 stop_epipe
+expect_log unmarked "Index projects was deleted while ePipe rebuilt it; rebuilding it again" "an index deleted during its rebuild rebuilt again"
+if [ "$(index_ops)" = "DELETE /projects PUT /projects PUT /projects/_mapping DELETE /projects PUT /projects PUT /projects/_mapping PUT /projects/_mapping" ]; then
+  echo "PASS only the index of the second rebuild marked as complete"
+else
+  echo "FAIL index operations: $(cat "$WORK/index.jsonl")"; FAILED=1
+fi
 expect_log unmarked "Rebuilding index projects from HopsFS block pool $BP2: it records no file system" \
   "a missing index rebuilt from what RonDB holds"
 python3 -I "$HERE/check.py" reindex "$WORK/bulk.jsonl" || FAILED=1
@@ -500,12 +517,22 @@ python3 -I "$HERE/check.py" held "$WORK/bulk.jsonl" || FAILED=1
 echo "== Scenario faults: requests OpenSearch turns down"
 start_epipe faults "hopsworks = true" "fs_mutations_tu = 500" "fs_mutations_tu = 50" "fs_mutations_tu = 2" \
   "elastic_concurrency = 1" "elastic_batch = 1000000" "stats = true" "metricsServer = 127.0.0.1:$METRICS_PORT"
+metrics() {
+  python3 -I -c 'import sys, urllib.request; print(urllib.request.urlopen(sys.argv[1]).read().decode())' \
+    "http://127.0.0.1:$METRICS_PORT/metrics"
+}
+if grep -qx 'epipe_fs_num_processed_events{scope="all_time"} 0' <<< "$(metrics)"; then
+  echo "PASS the metrics count processed events from 0"
+else
+  echo "FAIL the metrics have no count of processed events before the first"; FAILED=1
+fi
 sql hops -e "
 INSERT INTO hdfs_inodes (partition_id, parent_id, name, id, user_id, group_id, size, quota_enabled, is_dir, under_construction, logical_time, meta_enabled)
 VALUES (4, 4, 'reject.csv', 2001, 2, 2, 1, 0, 0, 0, 1, 0), (4, 4, 'busy.csv', 2002, 2, 2, 1, 0, 0, 0, 1, 0),
        (4, 4, 'too-large-1.csv', 2003, 2, 2, 1, 0, 0, 0, 1, 0), (4, 4, 'too-large-2.csv', 2004, 2, 2, 1, 0, 0, 0, 1, 0),
-       (4, 4, 'xattrs.csv', 2005, 2, 2, 1, 0, 0, 0, 1, 0), (4, 4, 'after.csv', 2006, 2, 2, 1, 0, 0, 0, 1, 0);
-INSERT INTO hdfs_xattrs (inode_id, namespace, name, value, num_parts, \`index\`) VALUES (2005, 0, 'blob', X'FF41', 1, 0),
+       (4, 4, 'xattrs.csv', 2005, 2, 2, 1, 0, 0, 0, 1, 0), (4, 4, 'after.csv', 2006, 2, 2, 1, 0, 0, 0, 1, 0),
+       (4, 4, '“Ana’s” – €5.csv', 2007, 2, 2, 1, 0, 0, 0, 1, 0);
+INSERT INTO hdfs_xattrs (inode_id, namespace, name, value, num_parts, \`index\`) VALUES (2005, 0, 'blob', X'FF41', 1, 0), (2005, 0, 'zero', X'310061', 1, 0),
   (2005, 0, 'deep', REPEAT('[', 13000), 4, 0), (2005, 0, 'deep', REPEAT('[', 13000), 4, 1),
   (2005, 0, 'deep', REPEAT('[', 13000), 4, 2), (2005, 0, 'deep', REPEAT('[', 13000), 4, 3),
   (2005, 0, 'big', REPEAT('x', 13000), 6, 0), (2005, 0, 'big', REPEAT('x', 13000), 6, 1),
@@ -517,11 +544,10 @@ sql hops -e "$(insert_log "(4, 2002, 1, 4, 4, 'busy.csv', 0, 4, 4, 'busy.csv')")
 wait_for "select count(*) from hops.hdfs_metadata_log" 0 "a document OpenSearch was too busy for consumed"
 sql hops -e "$(insert_log "(4, 2003, 1, 4, 4, 'too-large-1.csv', 0, 4, 4, 'too-large-1.csv'), (4, 2004, 1, 4, 4, 'too-large-2.csv', 0, 4, 4, 'too-large-2.csv')")"
 wait_for "select count(*) from hops.hdfs_metadata_log" 0 "a request too large consumed"
-sql hops -e "$(insert_log "(4, 2005, 2, 1, 0, 'blob', 10, 4, 4, 'xattrs.csv'), (4, 2005, 3, 1, 0, 'a\"b', 13, 4, 4, 'xattrs.csv'), (4, 2005, 4, 4, 0, 'deep', 10, 4, 4, 'xattrs.csv'), (4, 2005, 5, 6, 0, 'big', 10, 4, 4, 'xattrs.csv'), (4, 2006, 1, 4, 4, 'after.csv', 0, 4, 4, 'after.csv')")"
+sql hops -e "$(insert_log "(4, 2005, 2, 1, 0, 'blob', 10, 4, 4, 'xattrs.csv'), (4, 2005, 3, 1, 0, 'a\"b', 13, 4, 4, 'xattrs.csv'), (4, 2005, 4, 4, 0, 'deep', 10, 4, 4, 'xattrs.csv'), (4, 2005, 5, 6, 0, 'big', 10, 4, 4, 'xattrs.csv'), (4, 2005, 6, 1, 0, 'zero', 10, 4, 4, 'xattrs.csv'), (4, 2006, 1, 4, 4, 'after.csv', 0, 4, 4, 'after.csv'), (4, 2007, 1, 4, 4, '“Ana’s” – €5.csv', 0, 4, 4, '“Ana’s” – €5.csv')")"
 wait_for "select count(*) from hops.hdfs_metadata_log" 0 "xattrs with unusual bytes and names consumed"
 sleep 1
-METRICS=$(python3 -I -c 'import sys, urllib.request; print(urllib.request.urlopen(sys.argv[1]).read().decode())' \
-    "http://127.0.0.1:$METRICS_PORT/metrics")
+METRICS=$(metrics)
 if grep -qx "epipe_fs_rejected_documents_total 1" <<< "$METRICS"; then
   echo "PASS the metrics count the rejected document"
 else
@@ -554,7 +580,7 @@ python3 -I "$HERE/check.py" fallback "$WORK/bulk.jsonl" || FAILED=1
 echo "== Scenario backlog: a log bigger than the room ePipe has for it"
 sql < "$HERE/backlog.sql"
 start_epipe backlog "hopsworks = true" "fs_mutations_tu = 100" "fs_mutations_tu = 10" "fs_mutations_tu = 2" \
-  "max_pending_events = 40" "elastic_concurrency = 4"
+  "max_pending_events = 40" "elastic_concurrency = 4" "elastic_addr = 127.0.0.1:$BUSY_PORT,127.0.0.1:$STUB_PORT"
 wait_for "select count(*) from hops.hdfs_metadata_log" 0 "630 log rows written while ePipe was down consumed with room for 40"
 # One transaction, so one epoch, larger than the room: admitted whole or not at all.
 sql hops -e "
@@ -567,6 +593,48 @@ stop_epipe
 python3 -I "$HERE/check.py" backlog "$WORK/bulk.jsonl" || FAILED=1
 expect_log backlog "hdfs_metadata_log caught up (start): 630 rows from the log" "the backlog read from the log in passes the room allows"
 expect_log backlog "hdfs_metadata_log catches up from the log: the pipeline is full" "events that found no room read from the log"
+
+echo "== Scenario missed: a folder moves while ePipe has no room for the events that say so"
+start_epipe missed "hopsworks = true" "fs_mutations_tu = 100" "fs_mutations_tu = 10" "fs_mutations_tu = 2" "max_pending_events = 40"
+sql hops -e "$(insert_log "(4, 75, 5, 74, 74, 'a.txt', 0, 74, 74, 'a.txt')")"
+wait_for "select count(*) from hops.hdfs_metadata_log" 0 "a file's row consumed, its folder now cached"
+# The folder leaves ds and comes back below alice. Its own rows have a higher logical_time than its file's, so the log
+# gives them many passes later.
+sql hops -e "
+START TRANSACTION;
+UPDATE hdfs_inodes SET partition_id = 73, parent_id = 73 WHERE id = 74;
+$(insert_log "(4, 75, 6, 74, 74, 'a.txt', 1, 74, 74, 'a.txt'), (4, 75, 7, 74, 74, 'a.txt', 0, 74, 74, 'a.txt'), (4, 74, 101, 76, 76, 'sub', 1, 76, 76, 'sub'), (4, 74, 102, 73, 73, 'sub', 0, 73, 73, 'sub')")
+INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name)
+WITH RECURSIVE n(i) AS (SELECT 1000 UNION ALL SELECT i + 1 FROM n WHERE i < 1299)
+SELECT 4, i, 50, -1, -1, '-1', 2, 4, 4, CONCAT('f', i, '.csv') FROM n WHERE i % 10 <> 0;
+COMMIT;"
+wait_for "select count(*) from hops.hdfs_metadata_log" 0 "the move read from the log"
+sleep 1
+stop_epipe
+expect_log missed "hdfs_metadata_log catches up from the log: the pipeline is full" "the events of the move missed"
+python3 -I "$HERE/check.py" missed "$WORK/bulk.jsonl" || FAILED=1
+
+echo "== Scenario nothing: more rows with nothing to send than RonDB deletes in one transaction"
+for from in 1 10001; do
+  sql hops -e "
+SET cte_max_recursion_depth = 20000;
+INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name)
+WITH RECURSIVE n(i) AS (SELECT $from UNION ALL SELECT i + 1 FROM n WHERE i < $((from + 9999)))
+SELECT 4, 6, i, 1, 1, 'internal', 10, 4, 4, 'data.csv' FROM n;"
+done
+start_epipe nothing "hopsworks = true" "fs_mutations_tu = 100" "fs_mutations_tu = 500" "fs_mutations_tu = 2" \
+  "elastic_concurrency = 1" "ewait_time = 10000"
+wait_for "select count(*) from hops.hdfs_metadata_log" 0 "20,000 rows of one request consumed"
+stop_epipe
+
+echo "== Scenario replaced: a change of its schema replaces the log table while ePipe follows it"
+start_epipe replaced "hopsworks = true" "fs_mutations_tu = 100" "fs_mutations_tu = 10" "fs_mutations_tu = 2"
+sql hops -e "ALTER TABLE hdfs_metadata_log ALGORITHM = COPY, FORCE"
+wait_exit replaced "hdfs_metadata_log was dropped" "ePipe exits when the table it follows is gone"
+start_epipe replaced-again "hopsworks = true" "fs_mutations_tu = 100" "fs_mutations_tu = 10" "fs_mutations_tu = 2"
+sql hops -e "$(insert_log "(4, 1001, 100, -1, -1, '-1', 2, 4, 4, 'f1001.csv')")"
+wait_for "select count(*) from hops.hdfs_metadata_log" 0 "a row of the new table consumed after ePipe started again"
+stop_epipe
 
 echo "== Scenario lost: events RonDB drops when ePipe's event buffer is full"
 start_epipe lost "hopsworks = true" "fs_mutations_tu = 100" "fs_mutations_tu = 100" "fs_mutations_tu = 2" \

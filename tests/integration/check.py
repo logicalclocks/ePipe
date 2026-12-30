@@ -148,6 +148,9 @@ def faults(ops):
         expect(xattr_of(ops, 2005, "deep") == ["[" * 52000],
                "an xattr nested deeper than OpenSearch takes sent as text, not parsed"),
         expect(xattr_of(ops, 2005, "big") == [""], "an xattr value over 64 KB sent empty"),
+        expect(xattr_of(ops, 2005, "zero") == ["1\0a"], "an xattr value with a zero byte sent whole, as text"),
+        expect(inode_doc(ops, 2007, name="“Ana’s” – €5.csv", dataset_id=4),
+               "a file name with characters of Windows-1252 read back and used as a key"),
         expect([s["params"] for s in scripts] == [{"name": 'a"b'}] and 'a"b' not in scripts[0]["source"],
                "the name of a removed xattr passed to the script as a parameter"),
     ])
@@ -216,6 +219,12 @@ def backlog(ops):
     ])
 
 
+def missed(ops):
+    return expect(inode_doc(ops, 75, top_dir="carol") and last_doc(ops, 75).get("top_dir") == "alice",
+                  "a file whose folder moved while events were missed gets its new top directory: %s"
+                  % last_doc(ops, 75).get("top_dir"))
+
+
 def lost(ops):
     expected = {i: 67 if i < 1150 else 1 if i < 1200 else 0 for i in FILES}
     counts = {i: actions(ops, i).count("update") for i in FILES}
@@ -234,5 +243,5 @@ def initial(ops):
 
 
 ops = operations(sys.argv[2])
-sys.exit(0 if {"fs": fs, "reindex": reindex, "upgrade": upgrade, "added": added, "moved": moved, "faults": faults, "tags-walk": tags_walk, "tags-live": tags_live, "moves": moves, "held": held, "fallback": fallback, "backlog": backlog, "lost": lost,
+sys.exit(0 if {"fs": fs, "reindex": reindex, "upgrade": upgrade, "added": added, "moved": moved, "faults": faults, "tags-walk": tags_walk, "tags-live": tags_live, "moves": moves, "held": held, "fallback": fallback, "backlog": backlog, "missed": missed, "lost": lost,
                "restart": restart, "initial": initial}[sys.argv[1]](ops) else 1)

@@ -39,14 +39,14 @@ public:
   static std::atomic<bool> sRebuilding;
   // The logs whose events ePipe does not get: all while it waits for RonDB or OpenSearch at start or rebuilds the index.
   static std::atomic<int> sLogsNotFollowed;
+  // Documents OpenSearch rejected since ePipe started, those of a rebuild included.
+  static std::atomic<Uint64> sRejectedDocuments;
 
 protected:
   std::string getElasticSearchBulkUrl(std::string index);
   std::string getElasticSearchBulkUrl();
   BulkResult parseResponse(unsigned int code, const std::string& response) override;
 
-  // Documents OpenSearch rejected since ePipe started.
-  std::atomic<Uint64> mRejectedDocuments;
   const bool mStats;
   MovingCountersSet* const mCounters;
   // The lanes and the metrics server share mCounters.

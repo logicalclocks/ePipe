@@ -77,6 +77,8 @@ protected:
   // Called once the events handed to handleEvent since the last call make up whole epochs, or
   // whole GCIs for a GCI barrier.
   virtual void barrierChanged();
+  // Called when events were missed, once RonDB holds every change whose row the coming read of the log gives.
+  virtual void beforeSweep();
 
   Ndb* mNdbConnection;
 
@@ -228,7 +230,11 @@ void TableTailer<TableRow>::createListenerEvent() {
   for (evtvec_size_type i = 0; i < mTable->getNoEvents(); i++) {
     myEvent.addTableEvent(mTable->getEvent(i));
   }
-  myEvent.addEventColumns(mTable->getNoColumns(), mTable->getColumns());
+  myEvent.addTableEvent(NdbDictionary::Event::TE_DROP);
+  myEvent.setReportOptions(NdbDictionary::Event::ER_UPDATED | NdbDictionary::Event::ER_DDL);
+  for (strvec_size_type i = 0; i < mTable->getNoColumns(); i++) {
+    myEvent.addEventColumn(mTable->getColumn(i).c_str());
+  }
 
   if (myDict->createEvent(myEvent) == 0) {
     return;
@@ -263,7 +269,8 @@ void TableTailer<TableRow>::subscribe() {
                     "ePipe carries on, or start ePipe with reindex = true (EPIPE_REINDEX=true) to rebuild the "
                     "index from what RonDB holds.");
         }
-        mEventDefined = error.code != 4710;
+        // 241, Invalid schema object version: defined on a table that was replaced since.
+        mEventDefined = error.code != 4710 && error.code != 241;
         throw NdbRetryableError(mTable->getName(), error);
       }
       mRecAttr.assign(mTable->getNoColumns(), nullptr);
@@ -359,8 +366,11 @@ void TableTailer<TableRow>::poll() {
       case NdbDictionary::Event::TE_OUT_OF_MEMORY:
         resubscribe("events lost: the event buffer is full in epoch " + std::to_string(epoch), false);
         return;
-      case NdbDictionary::Event::TE_CLUSTER_FAILURE:
       case NdbDictionary::Event::TE_DROP:
+        LOG_FATAL(mTable->getName() << " was dropped, as when a change of its schema replaces it; ePipe exits, and "
+                  "follows the new table when it starts again");
+        break;
+      case NdbDictionary::Event::TE_CLUSTER_FAILURE:
       case NdbDictionary::Event::TE_ALTER:
       case NdbDictionary::Event::TE_STOP:
         resubscribe(std::string(getEventName(type)) + " in epoch " + std::to_string(epoch),
@@ -425,6 +435,7 @@ void TableTailer<TableRow>::endEpoch() {
   }
   if (mMode == AWAIT_CUT && mLastGci >= mCutGci) {
     LOG_INFO(mTable->getName() << " reads the log below GCI " << mCutGci);
+    beforeSweep();
     mMode = SWEEP;
     mCursor = std::numeric_limits<Int64>::min();
   }
@@ -604,6 +615,10 @@ const char* TableTailer<TableRow>::getEventName(NdbDictionary::Event::TableEvent
 template<typename TableRow>
 void TableTailer<TableRow>::barrierChanged() {
   //do nothing
+}
+
+template<typename TableRow>
+void TableTailer<TableRow>::beforeSweep() {
 }
 
 template<typename TableRow>

@@ -31,11 +31,24 @@ ProjectsElasticSearch::ProjectsElasticSearch(const HttpClientConfig elastic_clie
   mElasticBulkAddr = getElasticSearchBulkUrl();
 }
 
+// RonDB changes MaxDMLOperationsPerTransaction rows at most in one transaction, 32768 by default. Rows whose event has
+// nothing to send add no bytes to a request, so their number has no other bound.
+static const size_t MAX_ROWS_PER_TRANSACTION = 1000;
+
+template<typename LogTable>
+static void removeLogs(Ndb* connection, const std::vector<const LogHandler*>& rows) {
+  for (size_t first = 0; first < rows.size(); first += MAX_ROWS_PER_TRANSACTION) {
+    const std::vector<const LogHandler*> some(rows.begin() + first,
+        rows.begin() + std::min(rows.size(), first + MAX_ROWS_PER_TRANSACTION));
+    LogTable table;
+    withNdbRetry("Deleting " + table.getName() + " rows", [&]() { table.removeLogs(connection, some); });
+  }
+}
+
 void ProjectsElasticSearch::process(int lane, std::vector<eBulk>* bulks) {
   const MConn& conn = mConns[lane];
-  std::vector<const LogHandler*> logRHandlers;
+  std::vector<const LogHandler*> fsLogs, hopsworksLogs;
   std::vector<eEvent*> events;
-  int fslogs=0, hopsworkslogs=0;
   for (eBulk& bulk : *bulks) {
     LOG_DEBUG(bulk.toString());
     for (eEvent& event : bulk.mEvents) {
@@ -44,10 +57,13 @@ void ProjectsElasticSearch::process(int lane, std::vector<eBulk>* bulks) {
         events.push_back(&event);
       }
     }
-    logRHandlers.insert(logRHandlers.end(), bulk.mLogHandlers.begin(),
-        bulk.mLogHandlers.end());
-    fslogs += bulk.getCount(LogType::FSLOG);
-    hopsworkslogs += bulk.getCount(LogType::HOPSWORKSLOG);
+    for (const LogHandler* handler : bulk.mLogHandlers) {
+      if (handler != nullptr && handler->getType() == LogType::FSLOG) {
+        fsLogs.push_back(handler);
+      } else if (handler != nullptr && handler->getType() == LogType::HOPSWORKSLOG) {
+        hopsworksLogs.push_back(handler);
+      }
+    }
     if(mStats){
       boost::lock_guard<boost::mutex> guard(mCountersLock);
       mCounters->bulkReceived(bulk);
@@ -58,16 +74,8 @@ void ProjectsElasticSearch::process(int lane, std::vector<eBulk>* bulks) {
   if (!events.empty()) {
     send(lane, events, 0, events.size());
   }
-  if (fslogs > 0) {
-    withNdbRetry("Deleting hdfs_metadata_log rows", [&]() {
-      FsMutationsLogTable().removeLogs(conn.hopsConnection, logRHandlers);
-    });
-  }
-  if (hopsworkslogs > 0) {
-    withNdbRetry("Deleting ops_log rows", [&]() {
-      HopsworksOpsLogTable().removeLogs(conn.hopsworksConnection, logRHandlers);
-    });
-  }
+  removeLogs<FsMutationsLogTable>(conn.hopsConnection, fsLogs);
+  removeLogs<HopsworksOpsLogTable>(conn.hopsworksConnection, hopsworksLogs);
   if (mStats) {
     boost::lock_guard<boost::mutex> guard(mCountersLock);
     mCounters->bulksProcessed(start_time, bulks);
@@ -95,11 +103,11 @@ void ProjectsElasticSearch::send(int lane, const std::vector<eEvent*>& events, s
   BulkResult result = httpPostRequest(lane, mElasticBulkAddr, batch);
   if (result.mOutcome == BulkResult::DONE) {
     for (const std::string& rejected : result.mRejected) {
-      mRejectedDocuments++;
+      sRejectedDocuments++;
       LOG_ERROR("OpenSearch rejected " << rejected);
     }
   } else if (last - first == 1) {
-    mRejectedDocuments++;
+    sRejectedDocuments++;
     LOG_ERROR("OpenSearch refused document " << events[first]->getKey() << ": " << result.mError);
   } else {
     LOG_WARN("OpenSearch refused a request of " << (last - first) << " events, sending it in halves: " << result.mError);

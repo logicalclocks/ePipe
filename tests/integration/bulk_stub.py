@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Stand-in for OpenSearch: records each bulk request body and answers success, and keeps the
 indices and the _meta of their mappings for ePipe's index check. Usage:
-bulk_stub.py <port> <bulk.jsonl> <index.jsonl>"""
+bulk_stub.py <port> <bulk.jsonl> <index.jsonl>
+bulk_stub.py <port>, for a server that answers every request with 503."""
 import json
 import os
 import sys
@@ -10,14 +11,28 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = int(sys.argv[1])
-BULK = sys.argv[2]
-INDEX_OPS = sys.argv[3]
+UNAVAILABLE = len(sys.argv) == 2
+BULK, INDEX_OPS = (None, None) if UNAVAILABLE else sys.argv[2:4]
+CONTROL = os.path.dirname(BULK or "")
 # While this file exists, a request that names held-dir gets no answer.
-HOLD = os.path.join(os.path.dirname(BULK), "hold")
+HOLD = os.path.join(CONTROL, "hold")
+# Makes the next bulk request find the projects index deleted, as by an operator.
+DROP = os.path.join(CONTROL, "drop")
+# Makes the next read of a mapping get the 404 of a proxy that has no route to OpenSearch.
+NO_ROUTE = os.path.join(CONTROL, "no-route")
 # Index name to the _meta of its mapping.
 INDICES = {}
 LOCK = threading.Lock()
 BUSY = {"seen": 0}
+
+
+def once(control):
+    """Whether the test left this control file, which counts for one request."""
+    try:
+        os.remove(control)
+        return True
+    except FileNotFoundError:
+        return False
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -47,10 +62,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = self._body()
+        if UNAVAILABLE:
+            return self._reply({"message": "OpenSearch Security not initialized."}, 503)
         with open(BULK, "a") as f:
             f.write(json.dumps({"method": "POST", "path": self.path, "body": body,
                                 "authorization": self.headers.get("Authorization")}) + "\n")
         with LOCK:
+            if once(DROP):
+                INDICES.pop("projects", None)
             for line in body.split("\n"):
                 if line.strip():
                     action = next(iter(json.loads(line).values()))
@@ -88,7 +107,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         parts = self._parts()
+        if UNAVAILABLE:
+            return self._reply({"message": "OpenSearch Security not initialized."}, 503)
         if len(parts) == 2 and parts[1] == "_mapping":
+            if once(NO_ROUTE):
+                return self._reply({"message": "no Route matched with those values"}, 404)
             with LOCK:
                 if parts[0] not in INDICES:
                     return self._reply({"error": {"type": "index_not_found_exception"}, "status": 404}, 404)

@@ -258,6 +258,11 @@ public:
     }
   }
 
+  void forgetAll() {
+    boost::lock_guard<boost::mutex> guard(mLock);
+    clear();
+  }
+
 private:
   // A change, since a way up being read may end at a directory that was cached.
   void clear() {

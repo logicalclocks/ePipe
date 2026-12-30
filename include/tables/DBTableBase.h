@@ -95,17 +95,6 @@ public:
     return mColumns.size();
   }
 
- const char** getColumns() {
-    const char** columns = new const char*[getNoColumns()];
-    for (strvec_size_type i = 0; i < getNoColumns(); i++) {
-      std::string colStr = getColumn(i);
-      char* col = new char[colStr.size() + 1];
-      strcpy(col, colStr.c_str());
-      columns[i] = col;
-    }
-    return columns;
-  }
-  
 private:
   const std::string mTableName;
   StrVec mColumns;
@@ -320,15 +309,29 @@ protected:
     }
   }
 
-  std::string latin1_to_utf8(std::string &str) {
+  // The character of a byte in 0x80 to 0x9f: RonDB's latin1 is Windows-1252, with a control character for each of the
+  // five bytes that one leaves undefined.
+  static unsigned latin1High(uint8_t ch) {
+    static const uint16_t characters[32] = {
+      0x20ac, 0x0081, 0x201a, 0x0192, 0x201e, 0x2026, 0x2020, 0x2021, 0x02c6, 0x2030, 0x0160, 0x2039, 0x0152, 0x008d,
+      0x017d, 0x008f, 0x0090, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014, 0x02dc, 0x2122, 0x0161, 0x203a,
+      0x0153, 0x009d, 0x017e, 0x0178};
+    return characters[ch - 0x80];
+  }
+
+  std::string latin1_to_utf8(const std::string &str) {
     std::string strOut;
-    for (std::string::iterator it = str.begin(); it != str.end(); ++it) {
-      uint8_t ch = *it;
-      if (ch < 0x80) {
-        strOut.push_back(ch);
+    for (uint8_t ch : str) {
+      unsigned codePoint = ch >= 0x80 && ch <= 0x9f ? latin1High(ch) : ch;
+      if (codePoint < 0x80) {
+        strOut.push_back(codePoint);
+      } else if (codePoint < 0x800) {
+        strOut.push_back(0xc0 | codePoint >> 6);
+        strOut.push_back(0x80 | (codePoint & 0x3f));
       } else {
-        strOut.push_back(0xc0 | ch >> 6);
-        strOut.push_back(0x80 | (ch & 0x3f));
+        strOut.push_back(0xe0 | codePoint >> 12);
+        strOut.push_back(0x80 | (codePoint >> 6 & 0x3f));
+        strOut.push_back(0x80 | (codePoint & 0x3f));
       }
     }
     return strOut;
@@ -339,19 +342,18 @@ protected:
     std::string strOut;
     for (size_t i = 0; i < str.size(); i++) {
       uint8_t ch = str[i];
-      if (ch < 0x80) {
-        strOut.push_back(ch);
-      } else if ((ch & 0xe0) == 0xc0 && i + 1 < str.size()) {
-        unsigned codePoint = ((ch & 0x1f) << 6) | (static_cast<uint8_t>(str[i + 1]) & 0x3f);
-        strOut.push_back(codePoint <= 0xff ? static_cast<char>(codePoint) : '?');
-        i++;
-      } else {
-        // Beyond Latin-1, which no latin1 column can hold: skip the continuation bytes.
-        while (i + 1 < str.size() && (static_cast<uint8_t>(str[i + 1]) & 0xc0) == 0x80) {
-          i++;
-        }
-        strOut.push_back('?');
+      unsigned codePoint = ch < 0x80 ? ch : ch & (ch >= 0xf0 ? 0x07 : ch >= 0xe0 ? 0x0f : 0x1f);
+      while (ch >= 0x80 && i + 1 < str.size() && (static_cast<uint8_t>(str[i + 1]) & 0xc0) == 0x80) {
+        codePoint = codePoint << 6 | (static_cast<uint8_t>(str[++i]) & 0x3f);
       }
+      // No latin1 column holds any other character.
+      char latin1 = codePoint < 0x80 || (codePoint >= 0xa0 && codePoint <= 0xff) ? static_cast<char>(codePoint) : '?';
+      for (unsigned high = 0x80; latin1 == '?' && high <= 0x9f; high++) {
+        if (latin1High(high) == codePoint) {
+          latin1 = static_cast<char>(high);
+        }
+      }
+      strOut.push_back(latin1);
     }
     return strOut;
   }

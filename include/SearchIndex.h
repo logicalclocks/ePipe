@@ -26,6 +26,7 @@
 #include <rapidjson/writer.h>
 #include <algorithm>
 #include <initializer_list>
+#include <random>
 
 /*
  * The search index as a whole. The _meta of its mapping records the HopsFS file system it was
@@ -61,37 +62,40 @@ public:
         && meta[META_KEY][DOCUMENTS].GetInt() == DOCUMENTS_VERSION;
   }
 
-  // Creates the index if it is missing, and keeps what else its _meta holds.
-  void setBuiltFrom(const std::string& blockPoolId) {
+  // Deletes the index and creates it again from its template, empty and marked as being rebuilt.
+  void recreate() {
+    send(http::verb::delete_, "/" + mIndex, "", {200, 404});
+    create();
+    std::random_device random;
+    mRebuild = std::to_string(random()) + "-" + std::to_string(random());
     rapidjson::Document meta = getMeta();
-    if (meta.IsNull()) {
-      create();
-    }
-    if (!meta.IsObject()) {
-      meta.SetObject();
+    rapidjson::Value epipe(rapidjson::kObjectType);
+    epipe.AddMember(rapidjson::StringRef(REBUILD), rapidjson::Value(mRebuild.c_str(), meta.GetAllocator()),
+                    meta.GetAllocator());
+    mark(meta, epipe);
+  }
+
+  // Marks the index as built from the block pool. False, and nothing marked, when it is not the one recreate() made:
+  // deleted meanwhile, it was created again by the next document written.
+  bool finishRebuild(const std::string& blockPoolId) {
+    rapidjson::Document meta = getMeta();
+    if (!meta.IsObject() || !meta.HasMember(META_KEY) || !meta[META_KEY].IsObject()
+        || !meta[META_KEY].HasMember(REBUILD) || meta[META_KEY][REBUILD] != mRebuild.c_str()) {
+      return false;
     }
     rapidjson::Document::AllocatorType& allocator = meta.GetAllocator();
     rapidjson::Value epipe(rapidjson::kObjectType);
     epipe.AddMember(rapidjson::StringRef(BLOCK_POOL), rapidjson::Value(blockPoolId.c_str(), allocator), allocator);
     epipe.AddMember(rapidjson::StringRef(DOCUMENTS), DOCUMENTS_VERSION, allocator);
-    meta.RemoveMember(META_KEY);
-    meta.AddMember(rapidjson::StringRef(META_KEY), epipe, allocator);
-
-    rapidjson::Document mapping(rapidjson::kObjectType);
-    mapping.AddMember("_meta", rapidjson::Value(meta, mapping.GetAllocator()), mapping.GetAllocator());
-    send(http::verb::put, "/" + mIndex + "/_mapping", toJson(mapping), {200});
-  }
-
-  // Deletes the index and creates it again from its template, empty and unmarked.
-  void recreate() {
-    send(http::verb::delete_, "/" + mIndex, "", {200, 404});
-    create();
+    mark(meta, epipe);
+    return true;
   }
 
 private:
   static constexpr const char* META_KEY = "epipe";
   static constexpr const char* BLOCK_POOL = "hopsfs_block_pool";
   static constexpr const char* DOCUMENTS = "documents";
+  static constexpr const char* REBUILD = "rebuild";
   // Raised when the documents gain or change a field, so that an index built before is rebuilt.
   // 2: modification_time, extension, is_dir and name.sort. 3: top_dir. 4: tags.
   // 5: dataset_id is the inode id in a dataset's document too, and xattr holds user xattrs only. 6: hidden.
@@ -130,6 +134,19 @@ private:
 
   HttpClient mClient;
   const std::string mIndex;
+  std::string mRebuild;
+
+  // Replaces what ePipe keeps in the index's _meta and leaves the rest of it.
+  void mark(rapidjson::Document& meta, rapidjson::Value& epipe) {
+    if (!meta.IsObject()) {
+      meta.SetObject();
+    }
+    meta.RemoveMember(META_KEY);
+    meta.AddMember(rapidjson::StringRef(META_KEY), epipe, meta.GetAllocator());
+    rapidjson::Document mapping(rapidjson::kObjectType);
+    mapping.AddMember("_meta", rapidjson::Value(meta, mapping.GetAllocator()), mapping.GetAllocator());
+    send(http::verb::put, "/" + mIndex + "/_mapping", toJson(mapping), {200});
+  }
 
   // The _meta of the index's mapping: null when the index is missing, an object otherwise.
   rapidjson::Document getMeta() {
@@ -163,11 +180,15 @@ private:
       std::initializer_list<unsigned int> expected) {
     for (int attempt = 1;; attempt++) {
       HttpResponse response = mClient.send(verb, target, body);
-      if (response.mSuccess && std::find(expected.begin(), expected.end(), response.mCode) != expected.end()) {
+      // A 404 that does not name the index is not OpenSearch's, and says nothing about the index.
+      const bool notFromOpenSearch = response.mCode == 404
+          && response.mResponse.find("index_not_found_exception") == std::string::npos;
+      if (response.mSuccess && !notFromOpenSearch
+          && std::find(expected.begin(), expected.end(), response.mCode) != expected.end()) {
         return response;
       }
-      if (response.mSuccess && response.mCode < 500 && response.mCode != 429 && response.mCode != 401
-          && response.mCode != 403) {
+      if (response.mSuccess && !notFromOpenSearch && response.mCode < 500 && response.mCode != 429
+          && response.mCode != 401 && response.mCode != 403) {
         LOG_FATAL("OpenSearch answered " << verb << " " << target << " with " << response.mCode << ": "
                   << response.mResponse);
       }

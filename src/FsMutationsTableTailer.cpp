@@ -71,6 +71,12 @@ void FsMutationsTableTailer::barrierChanged() {
   }
 }
 
+void FsMutationsTableTailer::beforeSweep() {
+  // The log gives the rows of a file and those of the directories above it in no order between them, so a file may be
+  // looked up before the row that says its directory moved.
+  CacheSingleton<PlaceCache>::getInstance().forgetAll();
+}
+
 FsMutationRow FsMutationsTableTailer::consume() {
   FsMutationRow row;
   mQueue->wait_and_pop(row);

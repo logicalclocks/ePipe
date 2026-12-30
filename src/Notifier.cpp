@@ -131,12 +131,17 @@ void Notifier::matchIndexToDatabase() {
                  : sameFileSystem ? std::string(": its documents are from another version of ePipe")
                  : " in place of block pool " + *builtFrom));
     Ndb* hopsworks = create_ndb_connection(mMetaDatabaseName);
-    index.recreate();
-    Reindexer reindexer(hops, hopsworks, mElasticClientConfig, mElasticSearchIndex, mElasticBatchsize,
-                        mElasticIssueTime, mLRUCap, mElasticConcurrency);
     ElasticSearchBase::sRebuilding = true;
-    reindexer.run();
-    index.setBuiltFrom(*fileSystem);
+    while (true) {
+      index.recreate();
+      Reindexer reindexer(hops, hopsworks, mElasticClientConfig, mElasticSearchIndex, mElasticBatchsize,
+                          mElasticIssueTime, mLRUCap, mElasticConcurrency);
+      reindexer.run();
+      if (index.finishRebuild(*fileSystem)) {
+        break;
+      }
+      LOG_WARN("Index " << index.getName() << " was deleted while ePipe rebuilt it; rebuilding it again");
+    }
     ElasticSearchBase::sRebuilding = false;
     delete hopsworks;
   }
@@ -234,15 +239,15 @@ Ndb* Notifier::create_event_ndb_connection(const char* database) {
 
 void Notifier::connectionCheck(){
   NdbDictionary::Dictionary *myDict = mTestConnection->getDictionary();
-  NdbDictionary::Dictionary::List myList;
   while (true) {
+    NdbDictionary::Dictionary::List myList;
     // Only reports: the tailers resubscribe and the readers and lanes retry while RonDB is away.
     if(myDict->listIndexes(myList, "hdfs_metadata_log")){
       LOG_WARN("RonDB connection checker - failed: " << myDict->getNdbError().message);
     } else {
       LOG_INFO("RonDB connection checker - success");
     }
-    boost::this_thread::sleep(boost::posix_time::milliseconds(mPollMaxTimeToWait * 20));
+    boost::this_thread::sleep(boost::posix_time::milliseconds(std::max(1000, mPollMaxTimeToWait * 20)));
   }
 }
 

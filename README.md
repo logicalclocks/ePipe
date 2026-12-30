@@ -53,7 +53,7 @@ The hand-over between the table and events is cut at a global checkpoint (GCI): 
 
 `elastic_concurrency` bulk requests are in flight at once. A document's events always take the same request lane, so its requests go one after another.
 
-While RonDB is unavailable, reads, log deletions and subscriptions wait and retry; while OpenSearch is, or answers 401, 403, 429 or 5xx, or the index is closed, or something in between answers 400, bulk requests do. A document that OpenSearch rejects for what it holds, such as an xattr whose value does not fit the type another file gave that field, is logged, counted in `epipe_fs_rejected_documents_total` and left out of the index.
+While RonDB is unavailable, reads, log deletions and subscriptions wait and retry; while OpenSearch is, or answers 401, 403, 429 or 5xx, or the index is closed, or something in between answers 400, bulk requests do, each attempt at the next address of `elastic_addr` after a 429 or 5xx. After ten minutes of 401 ePipe exits, to start with the current password. It also exits when a log table it follows is dropped, as when a schema change replaces it, and follows the new one when it starts again. A document that OpenSearch rejects for what it holds, such as an xattr whose value does not fit the type another file gave that field, is logged, counted in `epipe_fs_rejected_documents_total` and left out of the index.
 
 HopsFS logs the rename of a directory within a dataset for the directory alone. ePipe then indexes all below it again, and deletes the log row of the rename once OpenSearch has the directory and all below it.
 
@@ -65,7 +65,7 @@ What is left out of the index, or stays in it:
 * Files still being written are skipped by a walk and a rebuild; HopsFS logs them when they are closed.
 * HopsFS logs nothing for a file that a rename with overwrite replaces, nor for a file deleted while it is written, so the document of such a file stays until the index is rebuilt. Hopsworks leaves it out of what a search returns, as its file is gone, but counts it.
 * `xattr` is mapped dynamically in one index for all projects. OpenSearch rejects a document whose xattr gives a field another type than an earlier document did, or adds a field past the index's field limit.
-* After all data nodes of RonDB failed at once, RonDB restarts from its last global checkpoint, up to a few seconds before the failure. Changes ePipe indexed after that checkpoint are then in the index and not in RonDB. Start ePipe with `reindex = true` once to rebuild the index.
+* After all data nodes of RonDB failed at once, RonDB restarts from its last global checkpoint, up to a few seconds before the failure. Changes ePipe indexed after that checkpoint are then in the index and not in RonDB. To rebuild the index, delete it and restart ePipe.
 
 A walk and a rebuild read the files of one directory into memory at once, about 300 bytes each: raise the memory limit of ePipe for directories of millions of files.
 
@@ -91,7 +91,7 @@ The `_meta` of the `projects` index mapping records the HopsFS file system the i
 | no file system yet | nothing recorded | waits for HopsFS to be formatted |
 | no file system | a file system | exits; with `reindex = true`, waits for HopsFS to be formatted and rebuilds the index |
 
-A rebuild deletes the index, creates it again from its template and the fields ePipe writes, writes its documents from RonDB, records the file system and the version, and then follows the logs. The index holds nothing RonDB does not, so a rebuild from the same file system loses nothing; search results are incomplete while it runs. `reindex = true` can stay set: an index built from the file system that RonDB holds is not rebuilt. To rebuild one anyway, delete the index and restart ePipe.
+A rebuild deletes the index, creates it again from its template and the fields ePipe writes, writes its documents from RonDB, records the file system and the version, and then follows the logs. While it runs, `epipe.rebuild` in the `_meta` identifies it; when the index has lost that at the end, because it was deleted meanwhile, ePipe rebuilds it again. The index holds nothing RonDB does not, so a rebuild from the same file system loses nothing; search results are incomplete while it runs. `reindex = true` can stay set: an index built from the file system that RonDB holds is not rebuilt. To rebuild one anyway, delete the index and restart ePipe.
 
 An initial restart of RonDB loses its data, and with it the events ePipe defined. A cluster failure otherwise keeps them, so when ePipe subscribes again after one and finds its event gone, it exits. Then either:
 

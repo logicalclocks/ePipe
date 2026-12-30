@@ -217,10 +217,11 @@ private:
           boost::optional<boost::shared_ptr<PCKMap>> projectDatasetsOpt = mProjectDatasets.get(project.mId);
           if (projectDatasetsOpt) {
             boost::shared_ptr<PCKMap> projectDatasets = projectDatasetsOpt.get();
-            for (auto it = projectDatasets->begin(); it != projectDatasets->end(); it++) {
-              mDatasets.remove(it->second);
+            auto dataset = projectDatasets->find(datasetName);
+            if (dataset != projectDatasets->end()) {
+              mDatasets.remove(dataset->second);
+              projectDatasets->erase(dataset);
             }
-            projectDatasets->erase(datasetName);
           }
         }
       }
