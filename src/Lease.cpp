@@ -42,8 +42,12 @@ Int64 Lease::nowMs() {
   return static_cast<Int64>(time.tv_sec) * 1000 + time.tv_nsec / 1000000;
 }
 
+bool Lease::confirmed() const {
+  return mHeld && nowMs() - mConfirmedAt < mTimes.mPauseMs;
+}
+
 bool Lease::mayWork() const {
-  return mHeld && !mStopped && nowMs() - mConfirmedAt < mTimes.mPauseMs;
+  return confirmed() && !mStopped;
 }
 
 Lease::Sending::Sending() : mLease(Lease::get()), mAllowed(true) {
@@ -237,6 +241,8 @@ void Lease::check(NdbTransaction* transaction) {
   executeTransaction(transaction, NdbTransaction::NoCommit);
   const LeaseRow row = finishRead(reading);
   if (!isMine(row)) {
+    // Its locks would hold up what lost() still has to write.
+    transaction->close();
     lost(row);
   }
 }
@@ -256,10 +262,15 @@ void Lease::lost(const LeaseRow& row) {
 }
 
 void Lease::handOver() {
+  boost::lock_guard<boost::mutex> guard(mHandOverLock);
   mStopped = true;
   const Int64 started = nowMs();
   while (mSending > 0 && nowMs() - started < mTimes.mDrainMs) {
     sleepMs(20);
+  }
+  mHeld = false;
+  if (mBeforeExit) {
+    mBeforeExit();
   }
   for (int attempt = 1; attempt <= 20; attempt++) {
     try {

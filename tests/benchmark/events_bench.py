@@ -15,6 +15,7 @@ time from the commit of its row until the consumer here has it. Both clocks are 
 Every run checks that each event arrives, once, and in order within its file. Results are JSON lines.
 """
 import argparse
+import concurrent.futures
 import datetime
 import glob
 import json
@@ -137,16 +138,19 @@ class Writer:
         run_all(run, writers)
 
     def burst(self, n, writers, chunk):
-        run_all(lambda share: [self.write(share, cursor, chunk) for cursor in [connect().cursor()]
-                               for _ in range(n // writers // chunk)], writers)
+        def run(share):
+            cursor = connect().cursor()
+            left = n // writers + (share < n % writers)
+            while left > 0:
+                self.write(share, cursor, min(left, chunk))
+                left -= min(left, chunk)
+        run_all(run, writers)
 
 
 def run_all(target, n):
-    threads = [threading.Thread(target=target, args=(i,)) for i in range(n)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
+    """Runs target(0) to target(n - 1) at once, and raises what any of them raised."""
+    with concurrent.futures.ThreadPoolExecutor(n) as pool:
+        list(pool.map(target, range(n)))
 
 
 def wait_for(consumer, written, timeout):

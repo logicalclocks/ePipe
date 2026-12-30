@@ -110,7 +110,7 @@ A pod that runs a process for each service is one instance, with one name. When 
 
 A former holder does no harm when it wakes up: the lease is checked before each request to OpenSearch and in each transaction that deletes log rows. The row it was working on is still in the log, so the new holder handles it.
 
-Instances are told apart by `instance`, by default the host's name, which is the pod's name in Kubernetes. No two running instances may share one. An instance that stands by serves its metrics, follows no logs and sends nothing to OpenSearch. `epipe_active{service="search"}` is 1 on the active instance, and `epipe_candidate_ready{service="search"}` is 1 there while another is ready to take over.
+Instances are told apart by `instance`, by default the host's name, which is the pod's name in Kubernetes. A name has 1 to 253 printable ASCII characters and no spaces. No two running instances may share one. An instance that stands by serves its metrics, follows no logs and sends nothing to OpenSearch. `epipe_active{service="search"}` is 1 on the active instance, and `epipe_candidate_ready{service="search"}` is 1 there while another is ready to take over.
 
 `epipe_lease` and its rows come from Hopsworks' database migration. ePipe waits while they are missing.
 

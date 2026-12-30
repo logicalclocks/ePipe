@@ -38,6 +38,8 @@ sent = " ".join(senders)
 expect(sent == expected or (expected.endswith("*") and sent.startswith(expected[:-1])),
        f"changes sent by '{sent}', expected '{expected}'")
 wrong = {i: (indexed[i], size) for i, size in sizes.items() if i in indexed and indexed[i] != size}
-expect(indexed and not wrong, f"the last document of each of {len(indexed)} changed files is current"
-       + (f"; wrong (indexed, RonDB): {dict(list(wrong.items())[:5])}" if wrong else ""))
+missing = sorted(sizes.keys() - indexed.keys())
+expect(sizes and not wrong and not missing, f"the last document of each of {len(sizes)} files is current"
+       + (f"; wrong (indexed, RonDB): {dict(list(wrong.items())[:5])}" if wrong else "")
+       + (f"; {len(missing)} without a document: {missing[:5]}" if missing else ""))
 sys.exit(failed)

@@ -67,7 +67,7 @@ public:
     return sLease;
   }
 
-  // What a process does before it exits because it lost the lease. To be set before acquire.
+  // What a process does before it exits without the lease, and before it gives the lease away. To be set before acquire.
   void beforeExit(std::function<void()> action) {
     mBeforeExit = action;
   }
@@ -81,6 +81,10 @@ public:
 
   // Gives the lease to the standby that is ready, or to nobody, and never works again. The process has to exit after.
   void handOver();
+
+  // For each step of a request that Sending allowed, when it may wait between them: false once the lease is not
+  // confirmed, and the step must not be taken.
+  bool confirmed() const;
 
   // Around one request to a server: false in it when the lease is not confirmed, and the request must not be sent.
   class Sending {
@@ -112,8 +116,9 @@ private:
   const std::string mApartFrom;
   const LeaseTimes mTimes;
   std::unique_ptr<Ndb> mNdb;
-  // For handOver, which a signal calls for on another thread.
+  // For handOver, which a signal calls for on another thread, also while the keeper is in it.
   std::unique_ptr<Ndb> mHandOverNdb;
+  boost::mutex mHandOverLock;
   boost::thread mKeeper;
   std::function<void()> mBeforeExit;
 

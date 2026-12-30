@@ -43,9 +43,10 @@ void EventService::start() {
   }
   mClusterWatch = boost::thread(&EventService::watchCluster, this);
 
-  // RonDB may have come back without the lease of this process, which then exits before watchCluster gets to it.
+  // RonDB may have come back without the lease of this process, which then exits before watchCluster gets to it. So may
+  // one that is stopped.
   mLease->beforeExit([this]() {
-    if (mAway && mActive) {
+    if (mAway) {
       noteOverflows();
     }
   });
@@ -64,11 +65,17 @@ void EventService::watchCluster() {
         LOG_WARN("No data node of RonDB answers");
       }
       mAway = true;
-    } else if (mAway && mActive) {
+    } else if (mAway) {
+      // Also on a standby: the active instance may have gone meanwhile.
       noteOverflows();
-      // What this process still holds belongs in front of the overflows, or nowhere.
-      LOG_FATAL("All data nodes of RonDB were away, and changes may be lost: noted an overflow for each dataset with "
-                "event rules; ePipe exits, and sends them when it starts again");
+      const std::string noted = "All data nodes of RonDB were away, and changes may be lost: noted an overflow for each "
+                                "dataset with event rules";
+      if (mActive) {
+        // What this process still holds belongs in front of the overflows, or nowhere.
+        LOG_FATAL(noted << "; ePipe exits, and sends them when it starts again");
+      }
+      LOG_WARN(noted);
+      mAway = false;
     }
     boost::this_thread::sleep(boost::posix_time::milliseconds(500));
   }

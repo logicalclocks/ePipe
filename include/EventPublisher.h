@@ -129,7 +129,7 @@ private:
   // 0 when Kafka does not say.
   int countPartitions(const std::string& topic);
 
-  // Waits while the producer has no room. An empty key and a partition go together.
+  // Waits while the producer has no room or the lease is not confirmed. An empty key and a partition go together.
   void send(const std::string& topic, const std::string& key, int partition, const std::string& payload,
             Delivery* delivery);
   void answered(Delivery* delivery, int error);

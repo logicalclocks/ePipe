@@ -22,6 +22,7 @@
 #include <boost/algorithm/string/case_conv.hpp>
 #include <boost/program_options.hpp>
 #include "Version.h"
+#include <algorithm>
 #include <csignal>
 #include <unistd.h>
 
@@ -259,7 +260,9 @@ int main(int argc, char** argv) {
       {barrier == EPOCH || barrier == GCI, "barrier is 0 (EPOCH) or 1 (GCI)"},
       {elastic_batch_size >= 1 && elastic_issue_time >= 1 && elastic_concurrency >= 1,
        "elastic_batch, ewait_time and elastic_concurrency are at least 1"},
-      {!instance.empty() && instance.size() <= 253, "instance has 1 to 253 characters"},
+      {!instance.empty() && instance.size() <= 253
+           && std::all_of(instance.begin(), instance.end(), [](unsigned char c) { return c > ' ' && c < 127; }),
+       "instance has 1 to 253 ASCII characters, none of them a space"},
       {service == "search" || service == "events", "service is search or events"},
       {service == "search" || !kafka.mBrokers.empty(), "events needs kafka_brokers"},
       {kafka.mCertPath.empty() == kafka.mKeyPath.empty(), "kafka_cert_path and kafka_key_path go together"},

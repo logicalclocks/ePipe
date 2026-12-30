@@ -214,13 +214,13 @@ void EventPublisher::publish() {
           }
         }
       }
-      boost::shared_ptr<Lease::Sending> sending = boost::make_shared<Lease::Sending>();
-      while (!*sending) {
-        sending.reset();
-        sleepMs(100);
-        sending = boost::make_shared<Lease::Sending>();
-      }
       for (size_t i = from; i < to; i++) {
+        boost::shared_ptr<Lease::Sending> sending = boost::make_shared<Lease::Sending>();
+        while (!*sending) {
+          sending.reset();
+          sleepMs(100);
+          sending = boost::make_shared<Lease::Sending>();
+        }
         const EventRow& row = (*batch)[i];
         EventRules both = rules[row.mDatasetId];
         if (row.mOldDatasetId != 0 && row.mOldDatasetId != row.mDatasetId) {
@@ -320,6 +320,10 @@ std::vector<EventPublisher::Record> EventPublisher::match(const EventRow& row, c
 void EventPublisher::send(const std::string& topic, const std::string& key, int partition, const std::string& payload,
     Delivery* delivery) {
   while (true) {
+    if (!Lease::get()->confirmed()) {
+      sleepMs(100);
+      continue;
+    }
     const rd_kafka_resp_err_t error = rd_kafka_producev(mKafka, RD_KAFKA_V_TOPIC(topic.c_str()),
         RD_KAFKA_V_PARTITION(partition), RD_KAFKA_V_KEY(key.empty() ? nullptr : key.data(), key.size()),
         RD_KAFKA_V_VALUE(const_cast<char*>(payload.data()), payload.size()), RD_KAFKA_V_MSGFLAGS(RD_KAFKA_MSG_F_COPY),
