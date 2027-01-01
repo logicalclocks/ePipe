@@ -86,6 +86,8 @@ private:
   void reset() {
     mCounters.clear();
     mAccumulators.clear();
+    // Present from the start, so an alert sees an ePipe that has processed nothing.
+    mCounters["num_processed_events"] = 0;
   }
 
   std::string getVar(std::string var) const{
@@ -126,7 +128,7 @@ struct MovingCountersBulkImpl : public MovingCounters, public MovingCountersBulk
 
   void bulkReceived(const eBulk& bulk) override{
     updateAccumlator("avg_batching_time_milliseconds", bulk.getBatchTimeMS());
-    updateAccumlator("avg_waiting_time_before_processing_milliseconds",bulk.getBatchTimeMS());
+    updateAccumlator("avg_waiting_time_before_processing_milliseconds",bulk.getWaitTimeMS());
     updateAccumlator("avg_ndb_processing_time_milliseconds",bulk.getProcessingTimeMS());
   }
 

@@ -21,8 +21,40 @@
 #define EPIPE_XATTRTABLE_H
 #include "DBTable.h"
 #include "FsMutationsLogTable.h"
+#include <map>
 
 #define XATTR_FIELD_NAME "xattr"
+
+// HopsFS takes about 1 MB per xattr. A value longer than this is indexed empty: a batch of such values would not
+// fit in memory, and a search finds little in them.
+#define MAX_INDEXED_XATTR_VALUE (64 * 1024)
+// Reading and writing JSON recurse once per level of nesting, on the stack of the thread. OpenSearch refuses a
+// document nested past its index.mapping.depth.limit of 20 anyway, and the value sits below doc.xattr.<name>.
+#define MAX_XATTR_JSON_DEPTH 16
+
+inline bool nestsAtMost(const std::string& json, int maxDepth) {
+  int depth = 0;
+  bool inString = false;
+  for (size_t i = 0; i < json.size(); i++) {
+    char c = json[i];
+    if (inString) {
+      if (c == '\\') {
+        i++;
+      } else if (c == '"') {
+        inString = false;
+      }
+    } else if (c == '"') {
+      inString = true;
+    } else if (c == '{' || c == '[') {
+      if (++depth > maxDepth) {
+        return false;
+      }
+    } else if (c == '}' || c == ']') {
+      depth--;
+    }
+  }
+  return true;
+}
 
 struct XAttrPartKey {
   Int64 mInodeId;
@@ -54,11 +86,11 @@ struct XAttrPartKey {
 typedef std::vector<XAttrPartKey> XAttrPartKeyVec;
 
 struct XAttrRowPart{
-  Int64 mInodeId;
-  Int8 mNamespace;
+  Int64 mInodeId = DONT_EXIST_INT64();
+  Int8 mNamespace = 0;
   std::string mName;
-  Int16 mIndex;
-  Int16 mNumParts;
+  Int16 mIndex = 0;
+  Int16 mNumParts = 0;
   std::string mValue;
 
   std::string to_string(){
@@ -100,7 +132,7 @@ struct XAttrRow {
       mInodeId = vec[0].mInodeId;
       mNamespace = vec[0].mNamespace;
       mName = vec[0].mName;
-      mValue = combineValues(vec);
+      mValue = indexed(combineValues(vec));
     }
   }
 
@@ -115,7 +147,11 @@ struct XAttrRow {
     mInodeId = inodeId;
     mNamespace = ns;
     mName = name;
-    mValue = value;
+    mValue = indexed(value);
+  }
+
+  static std::string indexed(const std::string& value) {
+    return value.size() > MAX_INDEXED_XATTR_VALUE ? std::string() : value;
   }
 
   std::string to_upsert_json(std::string index, FsOpType operation){
@@ -158,24 +194,6 @@ struct XAttrRow {
     stream << "-------------------------" << std::endl;
     return stream.str();
   }
-private:
-
-  std::string upsert() {
-    rapidjson::Document doc;
-    doc.Parse(getXAttrDoc(true).c_str());
-    rapidjson::Document xattr(&doc.GetAllocator());
-    if (!xattr.Parse(mValue.c_str()).HasParseError()) {
-      doc["doc"][XATTR_FIELD_NAME][mName.c_str()] = xattr.Move();
-      rapidjson::StringBuffer sbDoc;
-      rapidjson::Writer<rapidjson::StringBuffer> docWriter(sbDoc);
-      doc.Accept(docWriter);
-      return std::string(sbDoc.GetString());
-    }
-
-    LOG_DEBUG("XAttr is non json " << mName << "=" << mValue);
-    return getXAttrDoc(false);
-  }
-
   static std::string getDocUpdatePrefix(std::string index, Int64 inodeId){
     rapidjson::StringBuffer sbOp;
     rapidjson::Writer<rapidjson::StringBuffer> opWriter(sbOp);
@@ -196,30 +214,49 @@ private:
     return std::string(sbOp.GetString());
   }
 
-  static std::string removeXAttrScript(std::string xattrname){
+private:
 
+  std::string upsert() {
+    rapidjson::Document doc;
+    doc.Parse(getXAttrDoc(true).c_str());
+    rapidjson::Document xattr(&doc.GetAllocator());
+    // The parser stops at a zero byte, which no JSON text holds.
+    if (mValue.find('\0') == std::string::npos && nestsAtMost(mValue, MAX_XATTR_JSON_DEPTH)
+        && !xattr.Parse(mValue.c_str()).HasParseError()) {
+      doc["doc"][XATTR_FIELD_NAME][mName.c_str()] = xattr.Move();
+      rapidjson::StringBuffer sbDoc;
+      rapidjson::Writer<rapidjson::StringBuffer> docWriter(sbDoc);
+      doc.Accept(docWriter);
+      return std::string(sbDoc.GetString());
+    }
+
+    LOG_DEBUG("XAttr is non json " << mName << "=" << mValue);
+    return getXAttrDoc(false);
+  }
+
+  // The name is a parameter: users choose it, and OpenSearch compiles each new script source.
+  static std::string removeXAttrScript(std::string xattrname){
     rapidjson::StringBuffer sbOp;
     rapidjson::Writer<rapidjson::StringBuffer> opWriter(sbOp);
 
     opWriter.StartObject();
-
     opWriter.String("script");
-
-    std::stringstream rmout;
-    rmout << "if(ctx._source.containsKey(\"" << XATTR_FIELD_NAME << "\")){ ";
-    rmout << "if(ctx._source." << XATTR_FIELD_NAME << ".containsKey(\"" << xattrname << "\")){ ";
-    rmout << "ctx._source." << XATTR_FIELD_NAME << ".remove(\"" << xattrname<<  "\");";
-    rmout << "} else{ ctx.op=\"noop\";}";
-    rmout << "} else{ ctx.op=\"noop\";}";
-    opWriter.String(rmout.str().c_str());
-
+    opWriter.StartObject();
+    opWriter.String("source");
+    opWriter.String("if (ctx._source." XATTR_FIELD_NAME " != null && ctx._source." XATTR_FIELD_NAME
+                    ".containsKey(params.name)) { ctx._source." XATTR_FIELD_NAME ".remove(params.name); }"
+                    " else { ctx.op = \"noop\"; }");
+    opWriter.String("params");
+    opWriter.StartObject();
+    opWriter.String("name");
+    opWriter.String(xattrname.c_str());
+    opWriter.EndObject();
+    opWriter.EndObject();
     opWriter.String("upsert");
     opWriter.StartObject();
     opWriter.EndObject();
-
     opWriter.EndObject();
     return std::string(sbOp.GetString());
-
   }
 
   static std::string removeAllXAttrsScript(){
@@ -264,7 +301,7 @@ private:
       opWriter.StartObject();
       opWriter.EndObject();
     }else{
-      opWriter.String(mValue.c_str());
+      opWriter.String(mValue.data(), mValue.size());
     }
     opWriter.EndObject();
 
@@ -285,7 +322,7 @@ private:
   std::string combineValues(XAttrPartVec& partVec){
     std::string value;
     for(auto & part : partVec){
-       value = value + part.mValue;
+       value += part.mValue;
     }
     return value;
   }
@@ -293,6 +330,96 @@ private:
 
 typedef std::vector<XAttrRow> XAttrVec;
 typedef boost::unordered_map<std::string, XAttrVec> XAttrMap;
+
+/*
+ * A file's schematized tags. Hopsworks writes one user xattr per schema, tag.<schema>, holding
+ * {"schema_id": <id>, "value": <value as JSON text>}; older versions wrote one xattr "tags" holding
+ * [{"key": <schema>, "value": <value>}]. Both are indexed in the nested field "tags", never under
+ * "xattr", whose dynamic mapping would gain a field per property of every schema.
+ */
+#define TAGS_FIELD_NAME "tags"
+#define TAG_XATTR_PREFIX "tag."
+#define LEGACY_TAGS_XATTR "tags"
+#define USER_XATTR_NAMESPACE 0
+
+inline bool isTagXAttr(Int8 ns, const std::string& name) {
+  return ns == USER_XATTR_NAMESPACE && (name == LEGACY_TAGS_XATTR || name.rfind(TAG_XATTR_PREFIX, 0) == 0);
+}
+
+// Indexed under "xattr". HopsFS lets only its superuser read the trusted and system namespaces, so they stay out.
+inline bool isPlainXAttr(Int8 ns, const std::string& name) {
+  return ns == USER_XATTR_NAMESPACE && !isTagXAttr(ns, name);
+}
+
+/*
+ * The update that sets the inode's whole "tags" field from all its xattrs, so that no event drops a sibling tag
+ * and a retry writes the same. A per-schema tag wins over the legacy entry of the same schema; one that is not a
+ * well-formed envelope hides both, as Hopsworks does when it reads them.
+ */
+inline std::string tagsUpdateJson(const std::string& index, Int64 inodeId, const XAttrVec& xattrs) {
+  std::map<std::string, std::pair<int, std::string>> tags;
+  for (const XAttrRow& x : xattrs) {
+    if (x.mNamespace != USER_XATTR_NAMESPACE || x.mName != LEGACY_TAGS_XATTR) {
+      continue;
+    }
+    rapidjson::Document legacy;
+    if (!nestsAtMost(x.mValue, MAX_XATTR_JSON_DEPTH) || legacy.Parse(x.mValue.c_str()).HasParseError()
+        || !legacy.IsArray()) {
+      continue;
+    }
+    for (const rapidjson::Value& tag : legacy.GetArray()) {
+      if (tag.IsObject() && tag.HasMember("key") && tag["key"].IsString()) {
+        std::string value = tag.HasMember("value") && tag["value"].IsString() ? tag["value"].GetString() : "";
+        tags[tag["key"].GetString()] = std::make_pair(-1, value);
+      }
+    }
+  }
+  for (const XAttrRow& x : xattrs) {
+    if (x.mNamespace != USER_XATTR_NAMESPACE || x.mName.rfind(TAG_XATTR_PREFIX, 0) != 0) {
+      continue;
+    }
+    std::string schema = x.mName.substr(std::string(TAG_XATTR_PREFIX).size());
+    rapidjson::Document envelope;
+    if (!nestsAtMost(x.mValue, MAX_XATTR_JSON_DEPTH) || envelope.Parse(x.mValue.c_str()).HasParseError()
+        || !envelope.IsObject()
+        || !envelope.HasMember("schema_id") || !envelope["schema_id"].IsInt()
+        || !envelope.HasMember("value") || !envelope["value"].IsString()) {
+      tags.erase(schema);
+      continue;
+    }
+    tags[schema] = std::make_pair(envelope["schema_id"].GetInt(), envelope["value"].GetString());
+  }
+
+  rapidjson::StringBuffer sbDoc;
+  rapidjson::Writer<rapidjson::StringBuffer> docWriter(sbDoc);
+  docWriter.StartObject();
+  docWriter.String("doc");
+  docWriter.StartObject();
+  docWriter.String(TAGS_FIELD_NAME);
+  docWriter.StartArray();
+  for (const auto& tag : tags) {
+    docWriter.StartObject();
+    docWriter.String("schema");
+    docWriter.String(tag.first.c_str());
+    if (tag.second.first >= 0) {
+      docWriter.String("schema_id");
+      docWriter.Int(tag.second.first);
+    }
+    docWriter.String("value");
+    docWriter.String(tag.second.second.c_str());
+    docWriter.EndObject();
+  }
+  docWriter.EndArray();
+  docWriter.EndObject();
+  docWriter.String("doc_as_upsert");
+  docWriter.Bool(true);
+  docWriter.EndObject();
+
+  std::stringstream out;
+  out << XAttrRow::getDocUpdatePrefix(index, inodeId) << std::endl;
+  out << sbDoc.GetString() << std::endl;
+  return out.str();
+}
 typedef boost::unordered_map<std::string, XAttrPartVec> XAttrPartMap;
 
 class XAttrTable : public DBTable<XAttrRowPart> {
@@ -371,7 +498,12 @@ public:
     int retry = 0;
     while(!xAttrKeys.first.empty()) {
       if(retry > 5) {
-        LOG_ERROR("xattr are changing to fast - epipe cannot get a consistent read");
+        // Indexed as absent. One that is still being written has an event to come, which reads it again.
+        LOG_ERROR("Cannot read " << xAttrKeys.second.size() << " parts of xattrs whose rows do not match their number of parts");
+        break;
+      }
+      if (retry > 0) {
+        boost::this_thread::sleep(boost::posix_time::milliseconds(100));
       }
       XAttrPartVec xattrsParts = doRead(connection, xAttrKeys.first);
       xAttrKeys = combineBatch(xattrsParts, xattrs, batchedMutations, xAttrKeys);

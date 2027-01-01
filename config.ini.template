@@ -1,23 +1,18 @@
 # ePipe Configurations
 
+# rebuild the index at start unless it was built from the HopsFS that RonDB holds
 reindex = false
-# possible values [project, all]
-reindex_of = all
 
 # general configuration
 
 connection = 127.0.0.1:1186
 database = hops
 meta_database = hopsworks
-hive_meta_database = metastore
 poll_maxTimeToWait = 2000
 lru_cap = 10000
-prov_file_lru_cap = 10000
-prov_core_lru_cap = 100
-recovery = false
 
 # log level trace=0, debug=1, info=2, warn=3, error=4, fatal=5
-log_level = 1
+log_level = 2
 # log rotation size in bytes
 log_rotation_size=67108864
 log_dir=.
@@ -28,11 +23,8 @@ log_max_files=10
 barrier = 0
 
 
-# hopsworks
-hopsworks = false
-
-# hiveCleaner
-hivecleaner = false
+# index the projects and datasets of Hopsworks, and only the files in its datasets
+hopsworks = true
 
 # Watch Units, uncomment to enable
 
@@ -48,18 +40,20 @@ fs_mutations_tu = 5
 #schamebased_tu = 5
 #schamebased_tu = 5
 
-provenance_tu = 1000
-provenance_tu = 5
-provenance_tu = 5
-
 
 # ElasticSearch configuration
 
 elastic_addr = 127.0.0.1:9200
 index = projects
-app_provenance_index = appprovenance
 elastic_batch = 5000
 ewait_time = 5000
+# bulk requests in flight; a document's requests stay in order
+elastic_concurrency = 4
+
+# log rows held in memory at most; the rest wait in their log table
+max_pending_events = 100000
+# cap in MB on each RonDB event buffer; past it events are read from the log table instead
+eventbuffer_max_mb = 128
 
 ssl_enabled = false
 ca_path =

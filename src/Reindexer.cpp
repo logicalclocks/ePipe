@@ -50,64 +50,96 @@ struct DatasetInfo{
   }
 };
 
+// What fn reads, once RonDB answers.
+template<typename Fn>
+static auto read(const std::string& what, Fn fn) -> decltype(fn()) {
+  decltype(fn()) result;
+  withNdbRetry(what, [&]() { result = fn(); });
+  return result;
+}
+
 typedef std::vector<DatasetInodes> DatasetInodesVec;
 
 typedef boost::unordered_map<Int64, DatasetInfo> DatasetInfoMap;
 
-Reindexer::Reindexer(const char* connection_string, const char* database_name,
-        const char* meta_database_name, const char* hive_meta_database_name,
+Reindexer::Reindexer(Ndb* hops_connection, Ndb* hopsworks_connection,
         const HttpClientConfig elastic_client_config, const std::string search_index, int
-        elastic_batch_size, int elastic_issue_time, int lru_cap)
-: ClusterConnectionBase(connection_string, database_name, meta_database_name, hive_meta_database_name),
+        elastic_batch_size, int elastic_issue_time, int lru_cap, int lanes)
+: mHopsConnection(hops_connection), mHopsworksConnection(hopsworks_connection),
   mSearchIndex(search_index), mLRUCap(lru_cap) {
   mElasticSearch = new ProjectsElasticSearch(elastic_client_config, elastic_issue_time,
-          elastic_batch_size, false, MConn());
+          elastic_batch_size, false, std::vector<MConn>(lanes));
 }
 
 void Reindexer::run() {
   ptime start = Utils::getCurrentTime();
   mElasticSearch->start();
 
-  Ndb* metaConn = create_ndb_connection(mMetaDatabaseName);
-  Ndb* conn = create_ndb_connection(mDatabaseName);
+  Ndb* metaConn = mHopsworksConnection;
+  Ndb* conn = mHopsConnection;
 
   ProjectTable projectsTable(mLRUCap);
   INodeTable inodesTable(mLRUCap);
   DatasetTable datasetsTable(mLRUCap);
-  XAttrTable xAttrTable;
 
   int projects = 0;
   int nonExistentProject = 0;
   int totalDatasets = 0;
   DatasetInfoMap dsInfoMap;
 
-  projectsTable.getAll(metaConn);
-  INodeRow projectsInode = inodesTable.getProjectsInode(conn);
-  while (projectsTable.next()) {
-    ProjectRow project = projectsTable.currRow();
+  ProjectVec allProjects = read("Reading the projects", [&]() {
+    ProjectVec rows;
+    projectsTable.getAll(metaConn);
+    while (projectsTable.next()) {
+      rows.push_back(projectsTable.currRow());
+    }
+    return rows;
+  });
+  INodeRow projectsInode = read("Reading /Projects", [&]() { return inodesTable.getProjectsInode(conn); });
+  for (ProjectRow& project : allProjects) {
+    projects++;
     //assumption is project dirs have parentId = partitionId
-    INodeRow projectInode = inodesTable.get(conn, projectsInode.mId, project.mProjectName, projectsInode.mId);
-    if (project.mProjectName == projectInode.mName && projectsInode.mId == projectInode.mParentId) {
-      eBulk bulk;
-      bulk.push(Utils::getCurrentTime(), project.to_upsert_json(mSearchIndex, projectInode.mId));
-      mElasticSearch->addData(bulk);
-    } else {
+    INodeRow projectInode = read("Reading a project", [&]() {
+      return inodesTable.get(conn, projectsInode.mId, project.mProjectName, projectsInode.mId);
+    });
+    if (project.mProjectName != projectInode.mName || projectsInode.mId != projectInode.mParentId) {
       LOG_WARN("Project [" << project.mId << ", " << project.mProjectName
               << "] doesn't have an inode ");
       nonExistentProject++;
+      continue;
     }
-    projects++;
+    eBulk projectBulk;
+    projectBulk.push(projectInode.mId, Utils::getCurrentTime(), project.to_upsert_json(mSearchIndex, projectInode.mId));
+    mElasticSearch->addData(projectBulk);
 
-    DatasetVec projectDatasets = datasetsTable.getByProjectId(metaConn, project.mId);
+    DatasetVec projectDatasets = read("Reading a project's datasets", [&]() {
+      return datasetsTable.getByProjectId(metaConn, project.mId);
+    });
     for (DatasetVec::iterator datasetIt = projectDatasets.begin(); datasetIt != projectDatasets.end(); ++datasetIt) {
       DatasetRow dataset = *datasetIt;
+      if (!dataset.isIndexed(project.mProjectName)) {
+        LOG_INFO("Skip Dataset " << dataset.mDatasetName << ": not indexed");
+        continue;
+      }
 
       //assumption is dataset dirs have parentId = partitionId
-      INodeRow datasetInode = inodesTable.get(conn, projectInode.mId, dataset.mDatasetName, projectInode.mId);
+      INodeRow datasetInode = read("Reading a dataset", [&]() {
+        INodeRow row = inodesTable.get(conn, projectInode.mId, dataset.mDatasetName, projectInode.mId);
+        return row.mName == dataset.mDatasetName ? inodesTable.withOwner(conn, row) : row;
+      });
+      // Live indexing follows hdfs_metadata_log, which HopsFS writes only for meta-enabled datasets.
+      if (datasetInode.mName != dataset.mDatasetName || !datasetInode.mMetaEnabled) {
+        LOG_INFO("Skip Dataset " << dataset.mDatasetName << ": no directory with metadata enabled");
+        continue;
+      }
 
       eBulk bulk;
-      bulk.push(Utils::getCurrentTime(), dataset.to_upsert_json(mSearchIndex, datasetInode.mId));
+      bulk.push(datasetInode.mId, Utils::getCurrentTime(), dataset.to_upsert_json(mSearchIndex, datasetInode.mId));
+      // The same document, with what the directory holds: its name, owner and modification time.
+      bulk.push(datasetInode.mId, Utils::getCurrentTime(), datasetInode.to_create_json(
+          mSearchIndex, datasetInode.mId, dataset.mProjectId));
       mElasticSearch->addData(bulk);
+      copyXAttrs(datasetInode);
 
       dsInfoMap[datasetInode.mId] = DatasetInfo(dataset.mProjectId, dataset.mDatasetName);
       totalDatasets++;
@@ -122,41 +154,13 @@ void Reindexer::run() {
 
   DatasetInodesVec datasetStats;
 
-  ULSet inodesWithXAttrs;
-  ULSet datasetInodeIds;
-
   for (DatasetInfoMap::iterator mapIt = dsInfoMap.begin(); mapIt != dsInfoMap.end(); ++mapIt) {
     Int64 datasetInodeId = mapIt->first;
     int projectId = mapIt->second.mProjectId;
     LOG_INFO("Copy Dataset " << mapIt->second.mName  << " [" << datasetInodeId << "]");
 
-    IQueue dirs;
-    dirs.push(datasetInodeId);
-    datasetInodeIds.insert(datasetInodeId);
-    int datasetInodes = 0;
-    while (!dirs.empty()) {
-      Int64 dirInodeId = dirs.front();
-      dirs.pop();
-      LOG_DEBUG("Copy Dir " << dirInodeId << " : remaining " << dirs.size() << " dirs");
-      //The partition id is the parent id for all files and directories under project subtree
-      INodeVec inodes = inodesTable.getByParentId(conn, dirInodeId, dirInodeId);
-      eBulk bulk;
-      for (INodeVec::iterator it = inodes.begin(); it != inodes.end(); ++it) {
-        INodeRow inode = *it;
-        if (inode.mIsDir) {
-          dirs.push(inode.mId);
-        }
-
-        if(inode.has_xattrs()){
-          inodesWithXAttrs.insert(inode.mId);
-        }
-
-        bulk.push(Utils::getCurrentTime(), inode.to_create_json(mSearchIndex, datasetInodeId, projectId));
-        totalInodes++;
-        datasetInodes++;
-      }
-      mElasticSearch->addData(bulk);
-    }
+    int datasetInodes = copyFiles(inodesTable, datasetInodeId, projectId);
+    totalInodes += datasetInodes;
     datasetStats.push_back(DatasetInodes(datasetInodeId, datasetInodes));
     datasets++;
     LOG_INFO("Dataset[" << datasetInodeId << "] " << datasets << "/" << totalDatasets
@@ -173,35 +177,6 @@ void Reindexer::run() {
     LOG_INFO("Dataset [ " << dsi.mDatasetId << ", " << dsInfoMap[dsi.mDatasetId].mName << " ] has " << dsi.mTotalNumberOfInodes << " files/dirs.");
   }
 
-  int numXAttrs = 0;
-  int nonExistentXAttrs = 0;
-  int nonExistentXAttrsForDatasets = 0;
-  for(ULSet::iterator it = inodesWithXAttrs.begin(); it != inodesWithXAttrs
-  .end(); ++it){
-    Int64 inodeId = *it;
-    eBulk bulk;
-    XAttrVec xattrs = xAttrTable.getByInodeId(conn, inodeId);
-    for(XAttrVec::iterator xit = xattrs.begin(); xit != xattrs.end(); ++xit){
-      XAttrRow xAttrRow = *xit;
-      if(xAttrRow.mInodeId == inodeId){
-        bulk.push(Utils::getCurrentTime(), xAttrRow.to_upsert_json(mSearchIndex));
-      }else{
-        if(datasetInodeIds.find(inodeId) == datasetInodeIds.end()){
-          LOG_WARN("XAttrs doesn't exists for [" << inodeId << "] - " << xAttrRow.to_string());
-          nonExistentXAttrs++;
-        }else{
-          LOG_DEBUG("Dataset [" << inodeId << "] does not have Xattrs attached");
-          nonExistentXAttrsForDatasets++;
-        }
-      }
-      mElasticSearch->addData(bulk);
-      numXAttrs++;
-    }
-  }
-
-  LOG_INFO((numXAttrs - nonExistentXAttrs - nonExistentXAttrsForDatasets) << " XAttrs added, "
-  << nonExistentXAttrs << " doesn't exists");
-
   mElasticSearch->shutdown();
   mElasticSearch->waitToFinish();
   LOG_INFO((projects + datasets + totalInodes - nonExistentProject) << " documents were added to Elasticsearch "
@@ -209,7 +184,70 @@ void Reindexer::run() {
   LOG_INFO("Reindexing done in " << Utils::getTimeDiffInMilliseconds(start, Utils::getCurrentTime()) << " msec");
 }
 
-Reindexer::~Reindexer() {
+int Reindexer::copyFiles(INodeTable& inodesTable, Int64 datasetInodeId, int projectId) {
+  std::stack<std::pair<Int64, Place>> dirs;
+  dirs.push(std::make_pair(datasetInodeId, Place()));
+  int copied = 0;
+  while (!dirs.empty()) {
+    Int64 dirInodeId = dirs.top().first;
+    Place dirPlace = dirs.top().second;
+    dirs.pop();
+    LOG_DEBUG("Copy Dir " << dirInodeId << " : remaining " << dirs.size() << " dirs");
+    //The partition id is the parent id for all files and directories under project subtree
+    INodeVec inodes = read("Reading a directory", [&]() {
+      return inodesTable.getByParentId(mHopsConnection, dirInodeId, dirInodeId);
+    });
+    eBulk bulk;
+    for (INodeVec::iterator it = inodes.begin(); it != inodes.end(); ++it) {
+      INodeRow inode = *it;
+      if (inode.mUnderConstruction) {
+        continue;
+      }
+      inode.mPlace = INodeTable::placeIn(dirPlace, dirInodeId == datasetInodeId, inode);
+      if (inode.mIsDir) {
+        dirs.push(std::make_pair(inode.mId, inode.mPlace));
+      }
+      bulk.push(inode.mId, Utils::getCurrentTime(), inode.to_create_json(mSearchIndex, datasetInodeId, projectId));
+      copied++;
+      // A request takes whole bulks, and OpenSearch limits the size of a request.
+      if (bulk.mEvents.size() >= 1000) {
+        mElasticSearch->addData(bulk);
+        bulk = eBulk();
+      }
+    }
+    mElasticSearch->addData(bulk);
+    for (const INodeRow& inode : inodes) {
+      if (!inode.mUnderConstruction) {
+        copyXAttrs(inode);
+      }
+    }
+  }
+  return copied;
+}
 
+void Reindexer::copyXAttrs(const INodeRow& inode) {
+  if (!inode.has_xattrs()) {
+    return;
+  }
+  XAttrVec xattrs = read("Reading a file's xattrs", [&]() {
+    return mXAttrTable.getByInodeId(mHopsConnection, inode.mId);
+  });
+  eBulk bulk;
+  bool tagged = false;
+  for (XAttrRow& xattr : xattrs) {
+    if (isTagXAttr(xattr.mNamespace, xattr.mName)) {
+      tagged = true;
+    } else if (isPlainXAttr(xattr.mNamespace, xattr.mName)) {
+      bulk.push(inode.mId, Utils::getCurrentTime(), xattr.to_upsert_json(mSearchIndex));
+    }
+  }
+  if (tagged) {
+    bulk.push(inode.mId, Utils::getCurrentTime(), tagsUpdateJson(mSearchIndex, inode.mId, xattrs));
+  }
+  mElasticSearch->addData(bulk);
+}
+
+Reindexer::~Reindexer() {
+  delete mElasticSearch;
 }
 

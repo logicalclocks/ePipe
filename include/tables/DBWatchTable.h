@@ -26,36 +26,60 @@
 typedef std::vector<NdbDictionary::Event::TableEvent> TEventVec;
 typedef typename TEventVec::size_type evtvec_size_type;
 
-template<typename TableRow>
-struct EpochsRowsMap{
-  std::vector<Uint64>* mEpochs;
-  boost::unordered_map<Uint64,std::queue<TableRow>* >* mRowsByEpoch;
-};
-
 enum LogType{
   FSLOG,
-  PROVAPPLOG,
-  PROVFILELOG,
-  HOPSWORKSLOG
+  HOPSWORKSLOG,
+  // A file a walk of its directory found: no log row stands behind it.
+  WALK
 };
 
 struct LogHandler{
+  virtual ~LogHandler() = default;
   virtual void removeLog(Ndb* connection) const= 0;
   virtual LogType getType() const = 0;
   virtual std::string getDescription() const = 0;
+  // The row's key as its table's getPKStr gives it.
+  virtual std::string getPKStr() const = 0;
+  // Called once OpenSearch has the event and its log row is gone.
+  virtual void done() const {
+  }
 };
 
 template<typename TableRow>
 class DBWatchTable : public DBTable<TableRow> {
 public:
   DBWatchTable(const std::string table);
-  DBWatchTable(const std::string table, DBTableBase* companionTable);
   evtvec_size_type getNoEvents() const;
   NdbDictionary::Event::TableEvent getEvent(evtvec_size_type index) const;
-  EpochsRowsMap<TableRow> getAllForRecovery(Ndb* connection);
   virtual ~DBWatchTable();
   virtual std::string getPKStr(TableRow row);
   virtual LogHandler* getLogRemovalHandler(TableRow row);
+
+  // A log table, whose rows stay until ePipe deletes them, can be read again after events are lost.
+  bool isLog() const {
+    return !mRecoveryIndex.empty();
+  }
+
+  // Whether the row stays in the log although the tailer has passed it on and holds it no longer.
+  virtual bool staysInLog(const TableRow& row) const {
+    return false;
+  }
+
+  // The rows of a log table in the order of its recovery index, from the key `from` on, each with
+  // the GCI of its write and its key in that index, until visit returns false. Rows of one file
+  // come in the order HopsFS wrote them.
+  template<typename Visit>
+  void scanLog(Ndb* connection, Int64 from, Visit visit) {
+    this->scanIndexFrom(connection, mRecoveryIndex, from, [&](const TableRow& row, Uint64 gci) {
+      return visit(row, gci, getIndexKey(row));
+    });
+  }
+
+protected:
+  // The row's key in the recovery index.
+  virtual Int64 getIndexKey(const TableRow& row) {
+    return 0;
+  }
 
 private:
   TEventVec mWatchEvents;
@@ -69,11 +93,6 @@ protected:
 
 template<typename TableRow>
 DBWatchTable<TableRow>::DBWatchTable(const std::string table) : DBTable<TableRow>(table) {
-}
-
-template<typename TableRow>
-DBWatchTable<TableRow>::DBWatchTable(const std::string table, DBTableBase* companionTable) :
-DBTable<TableRow>(table, companionTable) {
 }
 
 template<typename TableRow>
@@ -101,54 +120,6 @@ void DBWatchTable<TableRow>::addRecoveryIndex(const std::string recovery) {
 
 template<typename TableRow>
 DBWatchTable<TableRow>::~DBWatchTable() {
-}
-
-template<typename TableRow>
-EpochsRowsMap<TableRow> DBWatchTable<TableRow>::getAllForRecovery(Ndb* connection) {
-  typedef boost::unordered_map<Uint64, std::queue<TableRow>* > EpochRows;
-  typedef typename EpochRows::iterator EpochRowIterator;
-
-  ptime start = Utils::getCurrentTime();
-
-  this->setReadEpoch(true);
-
-  EpochRows* rowsByEpoch = new EpochRows();
-  std::vector<Uint64>* epochs = new std::vector<Uint64>();
-
-  if(mRecoveryIndex != ""){
-    LOG_DEBUG("Read all for " << this->getName() << " recovery sorted by " <<
-    mRecoveryIndex);
-    this->getAll(connection, mRecoveryIndex);
-  }else{
-    LOG_DEBUG("Read all for " << this->getName() << " recovery");
-    this->getAll(connection);
-  }
-
-  while (this->next()) {
-    TableRow row = this->currRow();
-    Uint64 epoch = this->currEpoch();
-
-    EpochRowIterator curr = rowsByEpoch->find(epoch);
-    std::queue<TableRow>* currRows;
-    if (curr == rowsByEpoch->end()) {
-      currRows = new std::queue<TableRow>();
-      rowsByEpoch->emplace(epoch, currRows);
-      epochs->push_back(epoch);
-    } else {
-      currRows = curr->second;
-    }
-    currRows->push(row);
-  }
-
-  this->setReadEpoch(false);
-
-  std::sort(epochs->begin(), epochs->end());
-
-  LOG_DEBUG("ePipe done reading/sorting for " << this->getName()
-  << " recovery in " << Utils::getTimeDiffInMilliseconds(start, Utils::getCurrentTime()) << " msec");
-
-  EpochsRowsMap<TableRow> map {epochs, rowsByEpoch};
-  return map;
 }
 
 template<typename TableRow>

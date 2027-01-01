@@ -26,26 +26,56 @@
 #include "FsMutationsLogTable.h"
 #include "DocType.h"
 #include "Cache.h"
+#include <boost/algorithm/string/case_conv.hpp>
+
+// Where an inode is in its dataset.
+struct Place {
+  // The directory right below the dataset that holds it: in a project's Users dataset, the member whose home it is.
+  // Empty for the dataset itself and for a file in the dataset's root.
+  std::string mTopDir;
+  // Its name, or that of a directory between it and the dataset, starts with a dot.
+  bool mHidden = false;
+};
 
 struct INodeRow {
-  Int64 mParentId;
+  Int64 mParentId = DONT_EXIST_INT64();
   std::string mName;
-  Int64 mPartitionId;
-  Int64 mId;
-  Int64 mSize;
-  int mUserId;
-  int mGroupId;
+  Int64 mPartitionId = DONT_EXIST_INT64();
+  Int64 mId = DONT_EXIST_INT64();
+  Int64 mSize = 0;
+  // Milliseconds since the epoch.
+  Int64 mModificationTime = 0;
+  int mUserId = 0;
+  int mGroupId = 0;
   std::string mUserName;
   std::string mGroupName;
-  
-  int mLogicalTime;
-  FsOpType mOperation;
-  bool mIsDir;
-  Int8 mNumUserXAttrs;
-  Int8 mNumSysXAttrs;
 
-  bool has_xattrs(){
+  int mLogicalTime = 0;
+  FsOpType mOperation = FsAdd;
+  bool mIsDir = false;
+  Int8 mNumUserXAttrs = 0;
+  Int8 mNumSysXAttrs = 0;
+  // HopsFS logs mutations under a dataset directory only while this is set.
+  bool mMetaEnabled = false;
+  // HopsFS logs a file when it is closed, and logs nothing when one still being written is deleted.
+  bool mUnderConstruction = false;
+  Place mPlace;
+
+  bool hasHiddenName() const {
+    return !mName.empty() && mName[0] == '.';
+  }
+
+  bool has_xattrs() const {
     return mNumUserXAttrs > 0 ||  mNumSysXAttrs > 0;
+  }
+
+  // What follows the last dot, lower case; none for a directory or for a name such as .bashrc.
+  std::string extension() const {
+    std::string::size_type dot = mName.rfind('.');
+    if (mIsDir || dot == std::string::npos || dot == 0 || dot + 1 == mName.size()) {
+      return "";
+    }
+    return boost::algorithm::to_lower_copy(mName.substr(dot + 1));
   }
   
   static std::string to_delete_json(std::string index, Int64 inodeId) {
@@ -130,6 +160,22 @@ struct INodeRow {
     docWriter.String("size");
     docWriter.Int64(mSize);
 
+    docWriter.String("modification_time");
+    docWriter.Int64(mModificationTime);
+
+    docWriter.String("is_dir");
+    docWriter.Bool(mIsDir);
+
+    // An empty extension is written too, so an update replaces the one of a renamed file.
+    docWriter.String("extension");
+    docWriter.String(extension().c_str());
+
+    docWriter.String("top_dir");
+    docWriter.String(mPlace.mTopDir.c_str());
+
+    docWriter.String("hidden");
+    docWriter.Bool(mPlace.mHidden);
+
     docWriter.String("user");
     docWriter.String(mUserName.c_str());
 
@@ -147,94 +193,94 @@ struct INodeRow {
     out << sbDoc.GetString() << std::endl;
     return out.str();
   }
-
-  static std::string to_change_dataset_json(std::string index, FsMutationRow row){
-    std::stringstream out;
-    rapidjson::StringBuffer sbOp;
-    rapidjson::Writer<rapidjson::StringBuffer> opWriter(sbOp);
-
-    opWriter.StartObject();
-
-    opWriter.String("update");
-    opWriter.StartObject();
-
-    opWriter.String("_id");
-    opWriter.Int64(row.mInodeId);
-    opWriter.String("_index");
-    opWriter.String(index.c_str());
-
-    opWriter.EndObject();
-
-    opWriter.EndObject();
-
-    out << sbOp.GetString() << std::endl;
-
-    rapidjson::StringBuffer sbDoc;
-    rapidjson::Writer<rapidjson::StringBuffer> docWriter(sbDoc);
-
-    docWriter.StartObject();
-    docWriter.String("doc");
-    docWriter.StartObject();
-
-    docWriter.String("dataset_id");
-    docWriter.Int64(row.mDatasetINodeId);
-
-    docWriter.String("timestamp");
-    docWriter.Int(row.mLogicalTime);
-
-    docWriter.EndObject();
-
-    docWriter.String("doc_as_upsert");
-    docWriter.Bool(true);
-
-    docWriter.EndObject();
-
-    out << sbDoc.GetString() << std::endl;
-    return out.str();
-  }
-  
-  static std::string to_delete_change_dataset_json(std::string index, FsMutationRow row){
-    if(row.mOperation == FsDelete){
-      return to_delete_json(index, row.mInodeId);
-    }else if(row.mOperation == FsChangeDataset){
-      return to_change_dataset_json(index, row);
-    }
-    return "";
-  }
 };
 
 typedef boost::unordered_map<Int64, INodeRow> INodeMap;
 typedef std::vector<INodeRow> INodeVec;
 
-class FVInodeCache {
+// The hash part of the UNIQUE KEY inode_id_unique (id) that HopsFS 3.4.3.3 adds.
+// HopsFS keeps the older non-unique inode_idx only until every NameNode uses it.
+#define INODE_ID_UNIQUE_INDEX "inode_id_unique$unique"
+#define INODE_ID_INDEX "inode_idx"
+
+/*
+ * The dataset that holds each directory and the directory's place in it. The readers share it, since a directory that
+ * moves changes both for every directory below. Whenever it holds a directory it also holds
+ * each one between that and the dataset, so a change of an inode it does not hold leaves it right; that is why it is
+ * emptied when full instead of dropping single entries.
+ */
+class PlaceCache {
 public:
-  FVInodeCache(int lru_cap, const char* prefix) : mFeatureViewInodes(lru_cap, prefix) {}
-
-  bool contains(Int64 parentIId) {
-    return mFeatureViewInodes.contains(parentIId);
+  PlaceCache(int capacity, const char* prefix) : mCapacity(std::max(1, capacity)), mChanges(0) {
   }
 
-  Int64 get(Int64 parentIId) {
-    return mFeatureViewInodes.get(parentIId).get();
+  boost::optional<Place> get(Int64 directoryId, Int64 datasetId) {
+    boost::lock_guard<boost::mutex> guard(mLock);
+    auto it = mDirectories.find(directoryId);
+    if (it == mDirectories.end() || it->second.first != datasetId) {
+      return boost::none;
+    }
+    return it->second.second;
   }
 
-  void add(Int64 parentIId, Int64 featureViewIId) {
-    mFeatureViewInodes.put(parentIId, featureViewIId);
+  Uint64 changes() {
+    boost::lock_guard<boost::mutex> guard(mLock);
+    return mChanges;
   }
 
-  void remove(Int64 parentIId) {
-    mFeatureViewInodes.remove(parentIId);
+  // Keeps the directories of one way up, unless the cache was emptied or an inode left its place since changes() gave `changes`, before the
+  // way up was read.
+  void put(const std::vector<std::pair<Int64, Place>>& directories, Int64 datasetId, Uint64 changes) {
+    boost::lock_guard<boost::mutex> guard(mLock);
+    if (changes != mChanges) {
+      return;
+    }
+    if (mDirectories.size() + directories.size() > mCapacity) {
+      // `directories` may end below one that was cached, so without that one it is not kept either.
+      clear();
+      return;
+    }
+    for (const std::pair<Int64, Place>& directory : directories) {
+      mDirectories[directory.first] = std::make_pair(datasetId, directory.second);
+    }
   }
+
+  // Called for each logged change of an inode's place, before any later row is read. An Add is one too: a directory
+  // moved in from where HopsFS logs nothing.
+  void placeChanged(Int64 inodeId, bool added) {
+    boost::lock_guard<boost::mutex> guard(mLock);
+    // A new file's Add must not keep the ways up being read from being kept.
+    if (!added) {
+      mChanges++;
+    }
+    if (mDirectories.find(inodeId) != mDirectories.end()) {
+      clear();
+    }
+  }
+
+  void forgetAll() {
+    boost::lock_guard<boost::mutex> guard(mLock);
+    clear();
+  }
+
 private:
-  Cache<Int64, Int64> mFeatureViewInodes;
+  // A change, since a way up being read may end at a directory that was cached.
+  void clear() {
+    mDirectories.clear();
+    mChanges++;
+  }
+
+  const size_t mCapacity;
+  boost::mutex mLock;
+  boost::unordered_map<Int64, std::pair<Int64, Place>> mDirectories;
+  Uint64 mChanges;
 };
-typedef CacheSingleton<FVInodeCache> FeatureViewInodeCache;
 
 class INodeTable : public DBTable<INodeRow> {
 public:
 
   INodeTable(int lru_cap) : DBTable("hdfs_inodes"), mUsersTable(lru_cap),
-  mGroupsTable(lru_cap) {
+  mGroupsTable(lru_cap), mPlaces(CacheSingleton<PlaceCache>::getInstance(lru_cap, "Place")) {
     addColumn("parent_id");
     addColumn("name");
     addColumn("partition_id");
@@ -246,7 +292,9 @@ public:
     addColumn("is_dir");
     addColumn("num_user_xattrs");
     addColumn("num_sys_xattrs");
-    FeatureViewInodeCache::getInstance(lru_cap, "FeatureViewInodeCache");
+    addColumn("meta_enabled");
+    addColumn("modification_time");
+    addColumn("under_construction");
   }
 
   INodeRow getRow(NdbRecAttr* values[]) {
@@ -262,6 +310,9 @@ public:
     row.mIsDir = values[8]->int8_value() == 1;
     row.mNumUserXAttrs = values[9]->int8_value();
     row.mNumSysXAttrs = values[10]->int8_value();
+    row.mMetaEnabled = values[11]->isNULL() == 0 && values[11]->int8_value() == 1;
+    row.mModificationTime = values[12]->isNULL() == 0 ? values[12]->int64_value() : 0;
+    row.mUnderConstruction = values[13]->isNULL() == 0 && values[13]->int8_value() == 1;
     return row;
   }
 
@@ -270,14 +321,58 @@ public:
     key[0] = parentId;
     key[2] = partitionId;
     INodeVec inodes = doRead(connection, "c1", key, partitionId);
-    INodeVec results;
-    for(INodeVec::iterator it = inodes.begin(); it!=inodes.end(); ++it){
-      INodeRow row = *it;
-      row.mUserName = mUsersTable.get(connection, row.mUserId).mName;
-      row.mGroupName = mGroupsTable.get(connection, row.mGroupId).mName;
-      results.push_back(row);
+    for (INodeRow& inode : inodes) {
+      inode.mUserName = mUsersTable.get(connection, inode.mUserId).mName;
+      inode.mGroupName = mGroupsTable.get(connection, inode.mGroupId).mName;
     }
-    return results;
+    return inodes;
+  }
+
+  // The place of what a directory of the dataset, or the dataset itself, holds; `directory` is that one's own place.
+  static Place placeIn(const Place& directory, bool isDataset, const INodeRow& inode) {
+    Place place;
+    place.mTopDir = !isDataset ? directory.mTopDir : inode.mIsDir ? inode.mName : std::string();
+    place.mHidden = directory.mHidden || inode.hasHiddenName();
+    return place;
+  }
+
+  // None when the inode is not in the dataset.
+  boost::optional<Place> place(Ndb* connection, const INodeRow& inode, Int64 datasetId) {
+    if (inode.mId == datasetId) {
+      return Place();
+    }
+    Uint64 changes = mPlaces.changes();
+    std::vector<INodeRow> wayUp;
+    boost::optional<Place> above;
+    Int64 id = inode.mParentId;
+    while (id != datasetId) {
+      above = mPlaces.get(id, datasetId);
+      if (above) {
+        break;
+      }
+      INodeRow dir = getByInodeId(connection, id);
+      // HopsFS's own path depth limit; a longer way up means a broken chain.
+      if (dir.mId != id || wayUp.size() >= 1000) {
+        return boost::none;
+      }
+      wayUp.push_back(dir);
+      id = dir.mParentId;
+    }
+    std::vector<std::pair<Int64, Place>> directories;
+    for (auto dir = wayUp.rbegin(); dir != wayUp.rend(); ++dir) {
+      above = placeIn(above.get_value_or(Place()), !above, *dir);
+      directories.push_back(std::make_pair(dir->mId, *above));
+    }
+    if (!directories.empty()) {
+      mPlaces.put(directories, datasetId, changes);
+    }
+    return placeIn(above.get_value_or(Place()), !above, inode);
+  }
+
+  INodeRow withOwner(Ndb* connection, INodeRow row) {
+    row.mUserName = mUsersTable.get(connection, row.mUserId).mName;
+    row.mGroupName = mGroupsTable.get(connection, row.mGroupId).mName;
+    return row;
   }
 
   //quite expensive - use rarely - used to get the Projects inode
@@ -301,11 +396,39 @@ public:
     return inode;
   }
 
-  // This method should be avoid as much as possible since it triggers an index scan
+  // The inodes that exist, without the names of their users and groups.
+  INodeMap getByInodeIds(Ndb* connection, const std::vector<Int64>& ids) {
+    INodeMap result;
+    if (ids.empty()) {
+      return result;
+    }
+    if (!hasUniqueIdIndex(connection)) {
+      for (Int64 id : ids) {
+        INodeRow row = getByInodeId(connection, id);
+        if (row.mId == id) {
+          result[id] = row;
+        }
+      }
+      return result;
+    }
+    AnyVec keys;
+    for (Int64 id : ids) {
+      AnyMap key;
+      key[3] = id;
+      keys.push_back(key);
+    }
+    for (const INodeRow& row : doReadByUniqueIndex(connection, INODE_ID_UNIQUE_INDEX, keys)) {
+      result[row.mId] = row;
+    }
+    return result;
+  }
+
+  // A point lookup when inode_id_unique exists, otherwise a scan of every partition.
   INodeRow getByInodeId(Ndb* connection, Int64 inodeId) {
     AnyMap key;
     key[3] = inodeId;
-    INodeVec inodes = doRead(connection, "inode_idx", key);
+    INodeVec inodes = hasUniqueIdIndex(connection) ? doReadByUniqueIndex(connection, INODE_ID_UNIQUE_INDEX, key)
+                                                   : doRead(connection, INODE_ID_INDEX, key);
     INodeRow row;
     if (inodes.size() > 1) {
       LOG_ERROR("INodeId must be unique, got " << inodes.size()
@@ -353,6 +476,10 @@ public:
     }
 
     INodeVec inodes = doRead(connection, anyVec);
+    // A row that is not there comes back empty.
+    inodes.erase(std::remove_if(inodes.begin(), inodes.end(), [&](const INodeRow& row) {
+      return mutationsByInode.find(row.mId) == mutationsByInode.end();
+    }), inodes.end());
 
     UISet user_ids, group_ids;
     for (INodeVec::iterator it = inodes.begin(); it != inodes.end(); ++it) {
@@ -371,8 +498,8 @@ public:
       FsMutationRow fsrow = mutationsByInode[row.mId];
       row.mLogicalTime = fsrow.mLogicalTime;
       row.mOperation = fsrow.mOperation;
-      row.mUserName = mUsersTable.getFromCache(row.mUserId);
-      row.mGroupName = mGroupsTable.getFromCache(row.mGroupId);
+      row.mUserName = mUsersTable.get(connection, row.mUserId).mName;
+      row.mGroupName = mGroupsTable.get(connection, row.mGroupId).mName;
       result[row.mId] = row;
     }
     return result;
@@ -390,8 +517,19 @@ public:
   }
 
 private:
+  bool hasUniqueIdIndex(Ndb* connection) {
+    if (!mHasUniqueIdIndex) {
+      // The schema upgrade swallows a failed build of inode_id_unique, so it may be missing.
+      mHasUniqueIdIndex = hasIndex(connection, INODE_ID_UNIQUE_INDEX);
+      LOG_INFO("hdfs_inodes lookups by id use " << (mHasUniqueIdIndex.get() ? INODE_ID_UNIQUE_INDEX : INODE_ID_INDEX));
+    }
+    return mHasUniqueIdIndex.get();
+  }
+
   UserTable mUsersTable;
   GroupTable mGroupsTable;
+  PlaceCache& mPlaces;
+  boost::optional<bool> mHasUniqueIdIndex;
 
 };
 #endif /* INODETABLE_H */

@@ -39,7 +39,6 @@ protected:
   void resetTimer();
 
   const int mBatchSize;
-  bool mTimerProcessing;
   const int mTimeToWait;
 
 private:

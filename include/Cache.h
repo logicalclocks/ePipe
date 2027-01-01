@@ -58,6 +58,7 @@ public:
   void put(Key key, Value value);
   boost::optional<Value> get(Key key);
   void remove(Key key);
+  void clear();
   bool contains(Key key);
   void stats();
   virtual ~Cache();
@@ -116,9 +117,16 @@ void Cache<Key, Value>::put(Key key, Value value) {
     mCache.insert(typename CacheContainer::value_type(key, value));
     mInserts++;
   } else {
+    mCache.left.replace_data(it, value);
     //update to most recent
     mCache.right.relocate(mCache.right.end(), mCache.project_right(it));
   }
+}
+
+template<typename Key, typename Value>
+void Cache<Key, Value>::clear() {
+  boost::mutex::scoped_lock lock(mLock);
+  mCache.clear();
 }
 
 template<typename Key, typename Value>

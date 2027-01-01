@@ -23,7 +23,10 @@
 #include <boost/log/attributes.hpp>
 #include <boost/log/sources/logger.hpp>
 #include <boost/log/sinks/async_frontend.hpp>
+#include <boost/log/sinks/sync_frontend.hpp>
 #include <boost/log/sinks/text_file_backend.hpp>
+#include <boost/log/sinks/text_ostream_backend.hpp>
+#include <boost/core/null_deleter.hpp>
 #include <boost/log/utility/exception_handler.hpp>
 #include <boost/log/utility/setup/common_attributes.hpp>
 #include <boost/log/exceptions.hpp>
@@ -76,6 +79,23 @@ LogSeverityLevel Logger::mLoggerLevel = LogSeverityLevel::trace;
 
 void Logger::initLogging(const std::string logPrefix, const std::string logDir, int rotationSize, int maxFiles, LogSeverityLevel logLevel){
   mLoggerLevel = logLevel;
+  logging::core::get()->add_global_attribute("TimeStamp", attrs::local_clock());
+  logging::core::get()->set_exception_handler(
+    logging::make_exception_handler<logging::runtime_error, std::exception>(LoggerExceptionHandler{})
+    );
+
+  auto format = expr::format("%1%:[%2%]- %3%") % timestamp % severity % expr::smessage;
+
+  if (logDir.empty()) {
+    typedef sinks::synchronous_sink<sinks::text_ostream_backend> console_sink;
+    boost::shared_ptr<console_sink> sink(new console_sink());
+    sink->locked_backend()->add_stream(boost::shared_ptr<std::ostream>(&std::cout, boost::null_deleter()));
+    sink->locked_backend()->auto_flush(true);
+    sink->set_formatter(format);
+    sink->set_filter(severity >= logLevel);
+    logging::core::get()->add_sink(sink);
+    return;
+  }
 
   std::string _logDir = logDir;
   if(_logDir.at(logDir.length() - 1) != '/'){
@@ -95,22 +115,11 @@ void Logger::initLogging(const std::string logPrefix, const std::string logDir, 
 
   // Upon restart, scan the target directory for files matching the file_name pattern
   sink->locked_backend()->scan_for_files();
-  sink->set_formatter(
-      expr::format("%1%:[%2%]- %3%") 
-      % timestamp
-      % severity
-      % expr::smessage
-  );
+  sink->set_formatter(format);
 
   sink->set_filter(severity >= logLevel);
 
   logging::core::get()->add_sink(sink);
-
-  logging::core::get()->add_global_attribute("TimeStamp", attrs::local_clock());
-  
-  logging::core::get()->set_exception_handler(
-    logging::make_exception_handler<logging::runtime_error, std::exception>(LoggerExceptionHandler{})
-    );
 }
 
 void Logger::trace(const char* msg) {
@@ -136,7 +145,9 @@ void Logger::error(const char* msg) {
 void Logger::fatal(const char* msg) {
   log(LogSeverityLevel::fatal, msg);
   logging::core::get()->flush();
-  exit(EXIT_FAILURE);
+  std::cout.flush();
+  // Not exit(): it would destroy what the other threads still use.
+  _exit(EXIT_FAILURE);
 }
 
 bool Logger::isTrace() {

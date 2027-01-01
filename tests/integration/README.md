@@ -1,0 +1,52 @@
+# Integration tests
+
+`run.sh` starts a single-node RonDB cluster from a release tarball, loads the
+schemas ePipe reads, and runs ePipe against them. An HTTP stub stands in for
+OpenSearch: it records the bulk requests ePipe sends and keeps the index and its mapping's `_meta`.
+
+| Scenario | Checks |
+|----------|--------|
+| `fs` | an index marked with the HopsFS block pool in RonDB and current documents kept; `ops_log` project and dataset docs; `hdfs_metadata_log` add, xattr add, update and delete; startup recovery of a log row written while ePipe was down; Latin-1 file names; binary xattr values; no docs for the training datasets, the feature store or a feature group file; `ops_log` rows of a deleted dataset and project; a file moved out of the training datasets indexed in full; configured as in a pod, with OpenSearch by host name, the password from `EPIPE_PASSWORD` and the log on stdout, and with `hivecleaner`, an option ePipe no longer has |
+| `reindex` | with another HopsFS block pool in RonDB, ePipe exits; with `reindex = true` it deletes and recreates the index, indexes the project, the dataset with metadata enabled, its files and xattrs, skips the training datasets, the feature store, a dataset with metadata off and a dataset row without a directory, and marks the index with the new block pool; started again with `reindex = true`, it does not rebuild, also when a proxy answers its first request with a 404 of its own |
+| `upgrade` | an index marked with the file system but no document version, as the previous ePipe left it, rebuilt without `reindex = true` and marked with documents 6; the index created with `modification_time`, `extension`, `is_dir`, `top_dir`, `hidden`, `tags` and `name.sort`; a file's documents carry its modification time (0 for NULL), extension and `is_dir`, a directory's no extension; a folder with a dot name and all in it are marked `hidden`; a missing index rebuilt from what RonDB holds, and again when it is deleted during the rebuild |
+| `added` | the `ops_log` Add of a dataset with metadata on that already holds files indexes those files and folders, a subfolder's included, each with the directory right below the dataset that holds it (`top_dir`); a file or folder with a dot name, and what such a folder holds, is marked `hidden`; a file added later two directories down gets its `top_dir` and `hidden` by walking up; the Add of one with metadata off indexes none; after a directory is renamed, for which HopsFS logs one row, all below it is indexed with the new `top_dir`, and is no longer `hidden` when the new name has no dot; a changed dataset description replaces the cached one |
+| `tags` | a dataset walk writes a file's tags to the nested `tags` field, a per-schema `tag.<schema>` envelope over the legacy `tags` entry of the same schema, a malformed one left out, and keeps tags out of `xattr`; a tag added outside Hopsworks keeps its siblings, and a removed per-schema tag falls back to the legacy entry HopsFS still holds |
+| `moves` | a log row with the old name of a renamed file writes the file as it is; a row of a file that has left the dataset writes nothing; a folder that leaves a dataset and comes back under another folder gives its files their new `top_dir`; an xattr outside the user namespace is left out; the row of a directory's rename stays until OpenSearch has the directory, and is read again after ePipe is killed |
+| `faults` | a document OpenSearch rejects is logged, counted in `epipe_fs_rejected_documents_total` and left out, and indexing goes on; a request answered 429, or with a 429 for one document, or 503, or a 400 that is not OpenSearch's, or one for a closed index is sent again; one answered 413 is sent in halves; an xattr value that is not UTF-8 is sent with replacement characters; a value with a zero byte is sent whole; the name of a removed xattr is a script parameter; a file name with characters of Windows-1252 outside ISO 8859-1 is indexed; `epipe_fs_num_processed_events` is 0 before the first event |
+| `fallback` | inode lookups by id fall back to `inode_idx` when `inode_id_unique` is missing |
+| `backlog` | with room for 40 rows, 630 rows written while ePipe was down and then one transaction of 270 rows are read from the log in passes, each change of 300 files indexed once and in order, over 4 request lanes, with a second OpenSearch address that answers every request with 503 |
+| `missed` | a folder leaves a dataset and comes back elsewhere in one transaction ePipe has no room for; its file, whose rows the log gives many passes before the folder's, gets its new `top_dir` |
+| `nothing` | 20,000 rows with nothing to send to OpenSearch are deleted from the log, with RonDB limited to 12,000 changes in one transaction |
+| `replaced` | the log table is replaced by a copying `ALTER TABLE` while ePipe follows it; ePipe exits, and follows the new table when it starts again |
+| `lost` | a 10,050-row transaction overfills a 1 MB event buffer and RonDB drops the events of the single-row changes that follow it; ePipe subscribes again, reads those rows from the log and indexes each of the 10,100 changes once |
+| `restart` | the data node is killed and started again while ePipe runs; ePipe sees the cluster failure, reconnects, subscribes again and indexes a change written after the restart |
+| `initial` | after a native backup, the data node is initially restarted while ePipe runs; ePipe sees its event gone and exits, and exits again at start while RonDB holds no file system; after `ndb_restore` of the backup it carries on and indexes a new change |
+
+## Inputs
+
+| Variable | Value |
+|----------|-------|
+| `RONDB_DIR` | an extracted RonDB release, e.g. `rondb-26.10.3-linux-glibc2.28-x86_64` from `https://repo.hops.works/master/` |
+| `HOPS_SCHEMA_DIR` | `schema/` of `hops-metadata-dal-impl-ndb-enterprise` |
+| `HOPSWORKS_DDL` | `docker/migration/sql/ddl/V4.0.0__initial_tables.sql` of `hopsworks-ee` |
+| `EPIPE` | the binary, default `build/ePipe` |
+| `WORK` | scratch directory, default `tests/integration/work` |
+| `PORT` | first of six consecutive ports, default 41186 |
+
+## Run
+
+```
+RONDB_DIR=/opt/rondb-26.10.3-linux-glibc2.28-x86_64 \
+HOPS_SCHEMA_DIR=../hops-metadata-dal-impl-ndb-enterprise/schema \
+HOPSWORKS_DDL=../hopsworks-ee/docker/migration/sql/ddl/V4.0.0__initial_tables.sql \
+tests/integration/run.sh
+```
+
+```
+== Scenario fs: hdfs_metadata_log and ops_log
+PASS ops_log consumed
+...
+== ALL PASSED
+```
+
+The cluster needs about 1.5 GB of memory and is shut down on exit.

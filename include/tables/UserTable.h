@@ -25,7 +25,7 @@
 
 struct UserRow {
 
-  UserRow() {
+  UserRow() : mId(DONT_EXIST_INT()) {
 
   }
 
@@ -93,16 +93,10 @@ public:
     }
     LOG_DEBUG("get user from the database " << id);
     UserRow row = doRead(connection, id);
-    UsersCache::getInstance().put(row.mId, row);
-    return row;
-  }
-
-  std::string getFromCache(int id) {
-    boost::optional<UserRow> user_ptr = UsersCache::getInstance().get(id);
-    if (user_ptr) {
-      return user_ptr.get().mName;
+    if (row.mId == id) {
+      UsersCache::getInstance().put(id, row);
     }
-    return DONT_EXIST_STR();
+    return row;
   }
 
 };

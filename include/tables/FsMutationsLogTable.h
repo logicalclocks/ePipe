@@ -21,8 +21,8 @@
 #define FSMUTATIONSLOGTABLE_H
 
 #include "DBWatchTable.h"
-#include "ConcurrentPriorityQueue.h"
 #include "ConcurrentQueue.h"
+#include <boost/heap/priority_queue.hpp>
 
 enum FsOpType {
   FsAdd = 0,
@@ -62,6 +62,33 @@ inline static const char *FsOpTypeToStr(FsOpType optype) {
   }
 }
 
+// The files a walk has in the pipeline.
+class WalkProgress {
+public:
+  void sent(size_t files) {
+    boost::lock_guard<boost::mutex> guard(mLock);
+    mOpen += files;
+  }
+
+  void done() {
+    boost::lock_guard<boost::mutex> guard(mLock);
+    mOpen--;
+    mChanged.notify_all();
+  }
+
+  void waitUntilAtMost(size_t files) {
+    boost::unique_lock<boost::mutex> lock(mLock);
+    while (mOpen > files) {
+      mChanged.wait(lock);
+    }
+  }
+
+private:
+  boost::mutex mLock;
+  boost::condition_variable mChanged;
+  size_t mOpen = 0;
+};
+
 struct FsMutationPK {
   Int64 mDatasetINodeId;
   Int64 mInodeId;
@@ -88,6 +115,8 @@ struct FsMutationRow {
   std::string mInodeName;
 
   ptime mEventCreationTime;
+  // Set on a row that a walk made up for a file it found.
+  boost::shared_ptr<WalkProgress> mWalk;
 
   FsMutationPK getPK() {
     return FsMutationPK(mDatasetINodeId, mInodeId, mLogicalTime);
@@ -122,8 +151,10 @@ struct FsMutationRow {
     FsUpdate || mOperation == FsRename || mOperation == FsChangeDataset;
   }
 
+  // A move between two datasets is written as a full document: the file may come from a
+  // dataset that is not indexed, so there may be no document to update.
   bool requiresReadingINode(){
-    return mOperation == FsAdd || mOperation == FsUpdate || mOperation == FsRename;
+    return mOperation == FsAdd || mOperation == FsUpdate || mOperation == FsRename || mOperation == FsChangeDataset;
   }
 
   Int64 getPartitionId(){
@@ -196,7 +227,6 @@ struct FsMutationRowComparator {
   }
 };
 
-//typedef ConcurrentPriorityQueue<FsMutationRow, FsMutationRowComparator> CFSpq;
 typedef std::vector<FsMutationRow> Fmq;
 typedef ConcurrentQueue<FsMutationRow> CFSq;
 typedef boost::heap::priority_queue<FsMutationRow, boost::heap::compare<FsMutationRowComparator> > FSpq;
@@ -225,6 +255,33 @@ public:
       << ", ds=" << mPK.mDatasetINodeId << ", time=" << mPK.mLogicalTime << ")";
       return out.str();
     }
+
+    std::string getPKStr() const override {
+      std::stringstream stream;
+      stream << mPK.mDatasetINodeId << "-" << mPK.mInodeId << "-" << mPK.mLogicalTime;
+      return stream.str();
+    }
+  };
+
+  struct WalkHandler : public LogHandler{
+    boost::shared_ptr<WalkProgress> mWalk;
+    std::string mKey;
+
+    WalkHandler(FsMutationRow& row) : mWalk(row.mWalk), mKey(row.getPKStr()) {}
+    void removeLog(Ndb* connection) const override {
+    }
+    LogType getType() const override {
+      return LogType::WALK;
+    }
+    std::string getDescription() const override {
+      return "Walk (" + mKey + ")";
+    }
+    std::string getPKStr() const override {
+      return mKey;
+    }
+    void done() const override {
+      mWalk->done();
+    }
   };
 
   FsMutationsLogTable() : DBWatchTable("hdfs_metadata_log") {
@@ -239,6 +296,8 @@ public:
     addColumn("inode_parent_id");
     addColumn("inode_name");
     addWatchEvent(NdbDictionary::Event::TE_INSERT);
+    // HopsFS counts logical_time per inode: in this order the rows of a file come as it wrote them.
+    addRecoveryIndex("logical_time");
   }
 
   FsMutationRow getRow(NdbRecAttr* value[]) {
@@ -250,14 +309,15 @@ public:
     row.mPk1 = value[3]->int64_value();
     row.mPk2 = value[4]->int64_value();
     row.mPk3 = get_string(value[5]);
-    row.mOperation = static_cast<FsOpType> (value[6]->int8_value());
+    row.mOperation = static_cast<FsOpType> (value[6]->short_value());
     row.mInodePartitionId = value[7]->int64_value();
     row.mInodeParentId = value[8]->int64_value();
     row.mInodeName = get_string(value[9]);
     return row;
   }
 
-  void removeLogs(Ndb* connection, std::vector<const LogHandler*>& logrh) {
+  // The handlers are of rows of this table.
+  void removeLogs(Ndb* connection, const std::vector<const LogHandler*>& logrh) {
     try{
       removeLogsOneTransaction(connection, logrh);
     }catch(NdbTupleDidNotExist& e){
@@ -287,20 +347,22 @@ public:
   }
 
   LogHandler* getLogRemovalHandler(FsMutationRow row) override {
+    if (row.mWalk) {
+      return new WalkHandler(row);
+    }
     return new FSLogHandler(row.getPK());
   }
+
+protected:
+  Int64 getIndexKey(const FsMutationRow& row) override {
+    return row.mLogicalTime;
+  }
+
 private:
 
-  void removeLogsOneTransaction(Ndb* connection, std::vector<const LogHandler*>& logrh) {
+  void removeLogsOneTransaction(Ndb* connection, const std::vector<const LogHandler*>& logrh) {
     start(connection);
     for (auto log : logrh) {
-      if(log == nullptr){
-        continue;
-      }
-      if(log->getType() != LogType::FSLOG){
-        continue;
-      }
-
       const FSLogHandler* fslog = static_cast<const FSLogHandler*>
           (log);
 
@@ -316,15 +378,8 @@ private:
     end();
   }
 
-  void removeLogsMultiTransactions(Ndb* connection, std::vector<const LogHandler*>& logrh) {
+  void removeLogsMultiTransactions(Ndb* connection, const std::vector<const LogHandler*>& logrh) {
     for (auto log : logrh) {
-      if(log == nullptr){
-        continue;
-      }
-      if(log->getType() != LogType::FSLOG){
-        continue;
-      }
-
       const FSLogHandler* fslog = static_cast<const FSLogHandler*>
           (log);
 

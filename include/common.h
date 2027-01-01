@@ -38,6 +38,9 @@
 #include "rapidjson/stringbuffer.h"
 #include "rapidjson/document.h"
 #include "queue"
+#include <boost/make_shared.hpp>
+#include <boost/optional.hpp>
+#include <boost/shared_ptr.hpp>
 
 
 typedef std::queue<int> IQueue;
@@ -51,7 +54,6 @@ typedef std::vector<Int64> LVec;
 
 //Constansts
 
-#define RETRIES 5
 #define DELAY_BETWEEN_RETRIES 3
 #define VERBOSE 0
 #define WAIT_UNTIL_READY 30

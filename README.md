@@ -2,6 +2,105 @@
 
 ePipe is a metadata system for HopsFS that provides replicated-metadata-as-a-service. The key component of ePipe is a databus that both creates a consistent, correctly-ordered change stream from HopsFS and eventually delivers the stream with low latency (sub-second) to external stores and downstream clients. 
 
+Compatibility
+=============
+
+| Component | Version |
+|-----------|---------|
+| RonDB (NDB API, `librondbclient`) | 26.10 |
+| HopsFS schema (`hops` database) | 3.4.3.x, from `hops-metadata-dal-impl-ndb-enterprise` |
+| Hopsworks schema (`hopsworks` database) | `project`, `dataset` and `ops_log` as in Hopsworks 4 and 5 |
+
+File and app provenance are not supported: HopsFS dropped their tables (`hdfs_file_provenance_log`, `hdfs_file_provenance_xattrs_buffer`, `yarn_app_provenance_log`) in schema 3.2.0.14.
+
+What is indexed
+===============
+
+ePipe writes to the `projects` index:
+
+| Document | Source |
+|----------|--------|
+| a project | `ops_log` |
+| a dataset | `ops_log`, which Hopsworks writes only for searchable datasets |
+| a file or directory, with its extended attributes | `hdfs_metadata_log`, which HopsFS writes only under a dataset directory with metadata enabled |
+
+Only a project's own datasets are indexed: a dataset directly under `/Projects/<project>`, of type `DATASET` in the `dataset` table. Not indexed, even with metadata enabled:
+
+| Dataset | Holds |
+|---------|-------|
+| `<project>_featurestore.db` in the Hive warehouse (`dstype` FEATURESTORE) | feature group files |
+| `<project>_Training_Datasets` | training dataset files |
+| a project's Hive database (`dstype` HIVEDB) | Hive table files |
+
+For an event in a dataset that is not indexed, ePipe deletes the document with the event's inode id, which also removes a document an older ePipe wrote for it. A file moved into an indexed dataset is written in full.
+
+A rebuild of the index (see below) writes the same documents: every project, and each indexed dataset whose directory has metadata enabled, with its files.
+
+Delivery
+========
+
+`hdfs_metadata_log` and `ops_log` are ePipe's queue: a row stays until the bulk request with its document has succeeded, then ePipe deletes it. Events from RonDB are a fast path to those rows. Whenever events may have been missed, or there is no room for them, ePipe reads the log table instead, from its `logical_time` (or `id`) index, then follows events again. It does so:
+
+| When | Why |
+|------|-----|
+| at start | rows written while ePipe was down |
+| RonDB reports an epoch as inconsistent, or a data node failed | events may be lost |
+| ePipe's event buffer passes `eventbuffer_max_mb` | RonDB drops events; ePipe subscribes again on a new event buffer |
+| no epoch has come for 60 s, which otherwise happens ten times a second | RonDB's client waits for an epoch that a data node did not send in full before it stopped; ePipe subscribes again |
+| the table has a row of an earlier epoch that never came as an event, for which ePipe looks every 60 s | RonDB does not report every event it loses, as when a data node of several stops; `epipe_fs_missed_events_total` counts these rows |
+| RonDB failed as a whole | ePipe waits, reconnects and subscribes again, unless RonDB was initially restarted (see below) |
+| `max_pending_events` rows are already in the pipeline | memory stays bounded; the rest wait in the table |
+
+The hand-over between the table and events is cut at a global checkpoint (GCI): rows of earlier GCIs come from the table, events of later ones are held and passed on after it, so a file's changes reach OpenSearch in the order HopsFS logged them. Only a row whose event RonDB lost comes after newer rows of its file. ePipe writes a document from what RonDB holds of the file when it handles the row, so a late row does not bring back what has changed since. Delivery is at least once: a change whose document was sent but whose log row was not yet deleted when ePipe stopped is sent again.
+
+`elastic_concurrency` bulk requests are in flight at once. A document's events always take the same request lane, so its requests go one after another.
+
+While RonDB is unavailable, reads, log deletions and subscriptions wait and retry; while OpenSearch is, or answers 401, 403, 429 or 5xx, or the index is closed, or something in between answers 400, bulk requests do, each attempt at the next address of `elastic_addr` when the answer to the request was a 404, 429 or 5xx. When OpenSearch answers 401 more than ten minutes after it first did, and accepted no request of that lane in between, ePipe exits, to start with the current password. It also exits when a log table it follows is dropped, as when a schema change replaces it, and follows the new one when it starts again. A document that OpenSearch rejects for what it holds, such as an xattr whose value does not fit the type another file gave that field, is logged, counted in `epipe_fs_rejected_documents_total` and left out of the index.
+
+HopsFS logs the rename of a directory within a dataset for the directory alone. ePipe then indexes all below it again, and deletes the log row of the rename once OpenSearch has the directory and all below it.
+
+A document is written from what RonDB holds when the row is read, whatever the row says: a file renamed since is written under its new name, and one that has left the dataset since is left to the rows HopsFS logged for that.
+
+What is left out of the index, or stays in it:
+
+* An xattr value over 64 KB is indexed empty. A JSON value nested more than 16 levels deep is indexed as text.
+* Files still being written are skipped by a walk and a rebuild; HopsFS logs them when they are closed.
+* HopsFS logs nothing for a file that a rename with overwrite replaces, nor for a file deleted while it is written, so the document of such a file stays until the index is rebuilt. Hopsworks leaves it out of what a search returns, as its file is gone, but counts it.
+* `xattr` is mapped dynamically in one index for all projects. OpenSearch rejects a document whose xattr gives a field another type than an earlier document did, or adds a field past the index's field limit.
+* After all data nodes of RonDB failed at once, RonDB restarts from its last global checkpoint, up to a few seconds before the failure. Changes ePipe indexed after that checkpoint are then in the index and not in RonDB. To rebuild the index, delete it and restart ePipe.
+
+A walk and a rebuild read the files of one directory into memory at once, about 300 bytes each: raise the memory limit of ePipe for directories of millions of files.
+
+| Setting | Default | |
+|---------|---------|--|
+| `elastic_batch` | 5000 | bytes of JSON per bulk request |
+| `ewait_time` | 5000 | ms a lane waits for `elastic_batch` bytes before it sends |
+| `elastic_concurrency` | 4 | bulk requests in flight |
+| `max_pending_events` | 100000 | log rows held in memory |
+| `eventbuffer_max_mb` | 128 | MB of RonDB event buffer per tailed table |
+
+The index and the file system
+=============================
+
+The `_meta` of the `projects` index mapping records the HopsFS file system the index was built from, `epipe.hopsfs_block_pool`: the block pool id HopsFS created when it was formatted, which it keeps in `hdfs_variables`. The id stays with HopsFS's metadata through upgrades, backups and restores; a new file system has a new one. It also records `epipe.documents`, the version of the documents ePipe writes, now 6. Since 6 inode documents carry `hidden`, true for a file or folder whose name, or that of a folder that holds it within the dataset, starts with a dot; since 5 `dataset_id` is the inode id of the dataset's directory in every document, the dataset's own included, and `xattr` holds only xattrs of HopsFS's user namespace; since 4 documents carry the nested `tags`; since 3 inode documents carry `modification_time` (epoch ms), `extension` (lower case, empty for a directory or a name without one), `is_dir`, `name.sort` for sorting by name, and `top_dir`, the name of the directory right below the dataset that holds the file (empty for a file in the dataset's root). In a project's Users dataset `top_dir` names the member whose home folder holds the file, which is what Hopsworks search restricts on. At start, before it follows the logs, ePipe compares them:
+
+| RonDB holds | The index was built from | ePipe |
+|-------------|--------------------------|-------|
+| a file system | the same one, documents of this version | carries on |
+| a file system | the same one, documents of another version | rebuilds the index |
+| a file system | nothing recorded: a missing index, or one an older ePipe built | rebuilds the index |
+| a file system | another one | exits; with `reindex = true`, rebuilds the index |
+| no file system yet | nothing recorded | waits for HopsFS to be formatted |
+| no file system | a file system | exits; with `reindex = true`, waits for HopsFS to be formatted and rebuilds the index |
+
+A rebuild deletes the index, creates it again from its template and the fields ePipe writes, writes its documents from RonDB, records the file system and the version, and then follows the logs. While it runs, `epipe.rebuild` in the `_meta` identifies it; when the index has lost that at the end, because it was deleted meanwhile, ePipe rebuilds it again. The index holds nothing RonDB does not, so a rebuild from the same file system loses nothing; search results are incomplete while it runs. `reindex = true` can stay set: an index built from the file system that RonDB holds is not rebuilt. To rebuild one anyway, delete the index and restart ePipe.
+
+An initial restart of RonDB loses its data, and with it the events ePipe defined. A cluster failure otherwise keeps them, so when ePipe subscribes again after one and finds its event gone, it exits. Then either:
+
+* restore RonDB from a backup. The file system comes back with it, and ePipe carries on when it starts again, including with the log rows the backup held. The index then differs from RonDB by the changes made after the backup, until it is rebuilt: delete the `projects` index and restart ePipe.
+* or start ePipe with `reindex = true` (`EPIPE_REINDEX=true`; `epipe.config.reindex` in the Hopsworks Helm chart) to rebuild the index from what RonDB holds.
+
+On the index, ePipe's OpenSearch user needs `write` and `create_index` for documents and the `_meta`, `indices:admin/mappings/get` to read the `_meta`, and `indices:admin/delete` to rebuild it.
 
 How To build
 ============
@@ -9,50 +108,65 @@ How To build
 Using Docker
 ------------
 
-In this setup, we compile ePipe againt different platforms (ubuntu, centos) using docker containers. Therefore, you will need to have docker installed on your machine.
-
-Clone the ePipe repo, and then build it using docker.
 ```
 git clone https://github.com/logicalclocks/ePipe.git
 cd ePipe
 ./docker-build.sh
 ```
 
-The docker build script will create two docker images _epipe_build_ubuntu_ and _epipe_build_centos_ with their tag set to be the current ePipe version. These images are created based on the corresponding docker files located in _docker/ubuntu_ and _docker/centos_.
-Then, it will run the containers to build the ePipe code for both platforms. The resultant binaries will be found under _builds_ directory.
+The script builds the image _epipe_build_ubuntu_24.04_ from the `build-env` stage of the _Dockerfile_, tagged with the ePipe version, and builds ePipe in it. The result is _builds/epipe-&lt;version&gt;.tar.gz_:
+
+```
+epipe-0.23.0/bin/epipe
+epipe-0.23.0/lib/librondbclient.so.7.0.0
+epipe-0.23.0/conf/config.ini.template
+```
+
+`bin/epipe` finds `librondbclient` in `../lib`. It needs the system OpenSSL 3 at run time.
 
 **Interactive mode**
 
-You can use the docker interactive mode, to build and test ePipe againt ubuntu or centos depending on the image you use.
-An example of running a docker container with the ubuntu image (_epipe_build_ubuntu_) where we mount the ePipe repo to the container. The script _build.sh_ can then be used to build ePipe. 
-
 ```
 cd ePipe
-docker run --rm -v "$PWD":/usr/epipe:z -w /usr/epipe -it epipe_build_ubuntu:0.18.0 
+docker run --rm -v "$PWD":/usr/epipe:z -w /usr/epipe -it epipe_build_ubuntu_24.04:0.23.0
 epipe@24d10f5aacc3:/usr/epipe$ ./build.sh
 ```
+
+Container image
+---------------
+
+```
+docker build -t epipe:0.23.0 .
+```
+
+The image runs `/epipe/bin/epipe -c /epipe/conf/config.ini` as uid 1000; mount the configuration there. The Hopsworks Helm chart deploys it as the `epipe` subchart.
 
 Manual Setup
 ------------
 **Software Required**
 
-For compiling ePipe you will need the following software.
+On Ubuntu 24.04:
 
-* CMake 3.5.0 or higher (3.15.0 is recommended)
-* GCC 7.0 or higher
-* Boost 1.70 or higher 
+```
+apt-get install build-essential cmake libboost-system-dev libboost-date-time-dev \
+  libboost-program-options-dev libboost-thread-dev libboost-log-dev rapidjson-dev libssl-dev
+```
+
+* CMake 3.16 or higher
+* GCC with C++17
+* Boost 1.70 or higher
 * [RapidJson](http://rapidjson.org/) 1.1.0
-* [MySQL Cluster NDB](https://dev.mysql.com/downloads/cluster/)
+* RonDB 26.10, for the NDB API headers and `librondbclient`
 
-Untar the MySQL Cluster binaries in /usr/local/
+Untar RonDB in /usr/local/rondb:
 ```
 cd /usr/local
-wget https://dev.mysql.com/get/Downloads/MySQL-Cluster-7.6/mysql-cluster-gpl-7.6.10-linux-glibc2.12-x86_64.tar.gz
-tar xzvf mysql-cluster-gpl-7.6.10-linux-glibc2.12-x86_64.tar.gz
-ln -s mysql-cluster-gpl-7.6.10-linux-glibc2.12-x86_64 mysql
+wget https://repo.hops.works/master/rondb-26.10.3-linux-glibc2.28-x86_64.tar.gz
+tar xzf rondb-26.10.3-linux-glibc2.28-x86_64.tar.gz
+mv rondb-26.10.3-linux-glibc2.28-x86_64 rondb
 ```
 
-Clone the ePipe repo, and then build it.
+Build ePipe; pass `-DNDB_DIR=<dir>` to cmake for RonDB elsewhere.
 ```
 git clone https://github.com/logicalclocks/ePipe.git
 cd ePipe
@@ -77,4 +191,9 @@ A description of the allowed configuration parameters can be found in the config
 ./ePipe -d
 ```
 
-ePipe is installed as part of the Hopsworks platform as specified by the [epipe-chef](https://github.com/logicalclocks/epipe-chef) cookbook
+ePipe takes one API node slot in the RonDB cluster.
+
+How To Test
+============
+
+`tests/integration/run.sh` runs ePipe against a local RonDB cluster; see [tests/integration/README.md](tests/integration/README.md).
