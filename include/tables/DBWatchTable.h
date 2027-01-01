@@ -60,6 +60,11 @@ public:
     return !mRecoveryIndex.empty();
   }
 
+  // Whether the row stays in the log although the tailer has passed it on and holds it no longer.
+  virtual bool staysInLog(const TableRow& row) const {
+    return false;
+  }
+
   // The rows of a log table in the order of its recovery index, from the key `from` on, each with
   // the GCI of its write and its key in that index, until visit returns false. Rows of one file
   // come in the order HopsFS wrote them.

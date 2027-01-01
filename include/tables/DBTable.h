@@ -103,6 +103,8 @@ protected:
   std::vector<TableRow> doRead(Ndb* connection, std::string index, AnyMap& anys);
   std::vector<TableRow> doRead(Ndb* connection, std::string index, AnyMap& anys, boost::optional<Int64> partitionId);
   std::vector<TableRow> doReadByUniqueIndex(Ndb* connection, std::string index, AnyMap& anys);
+  // The rows that exist.
+  std::vector<TableRow> doReadByUniqueIndex(Ndb* connection, std::string index, AnyVec& keys);
 
   void doDelete(Any any);
   void doDelete(AnyMap& any);
@@ -386,6 +388,32 @@ std::vector<TableRow> DBTable<TableRow>::doReadByUniqueIndex(Ndb* connection, st
     }
   } else if (mCurrentTransaction->getNdbError().code != 626) {
     ndbFail(mCurrentTransaction->getNdbError());
+  }
+  close();
+  return results;
+}
+
+template<typename TableRow>
+std::vector<TableRow> DBTable<TableRow>::doReadByUniqueIndex(Ndb* connection, std::string index, AnyVec& keys) {
+  TransactionGuard guard(this);
+  start(connection);
+  mIndex = getIndex(mDatabase, index);
+  std::vector<std::pair<NdbOperation*, std::unique_ptr<NdbRecAttr*[]>>> rows;
+  for (AnyMap& key : keys) {
+    NdbIndexOperation* operation = getNdbIndexOperation(mCurrentTransaction, mIndex);
+    operation->readTuple(NdbOperation::LM_CommittedRead);
+    applyConditionOnOperation(operation, key);
+    rows.emplace_back(operation, std::unique_ptr<NdbRecAttr*[]>(getColumnValues(operation)));
+  }
+  if (mCurrentTransaction->execute(NdbTransaction::Commit, NdbOperation::AO_IgnoreError) != 0
+      && mCurrentTransaction->getNdbError().code != 626) {
+    ndbFail(mCurrentTransaction->getNdbError());
+  }
+  std::vector<TableRow> results;
+  for (auto& read : rows) {
+    if (found(read.first)) {
+      results.push_back(getRow(read.second.get()));
+    }
   }
   close();
   return results;

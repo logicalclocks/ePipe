@@ -33,52 +33,114 @@ bulk) {
   INodeRow projectsInode = mInodesTable.getProjectsInode(mNdbConnection.hopsConnection);
   DatasetProjects projects;
   if (mHopsworksEnabled) {
-    for (Fmq::iterator it = data_batch->begin(); it != data_batch->end(); ++it) {
-      FsMutationRow row = *it;
-      if (projects.find(row.mDatasetINodeId) == projects.end()) {
-        projects[row.mDatasetINodeId] = DatasetProjectSCache::getInstance().loadDatasetFromInode(row.mDatasetINodeId,
-                                                               mNdbConnection.hopsConnection, mInodesTable,
-                                                               mNdbConnection.hopsworksConnection, mProjectTable, mDatasetTable,
-                                                               projectsInode);
-      }
+    for (const FsMutationRow& row : *data_batch) {
+      projectOf(row.mDatasetINodeId, projects, projectsInode);
     }
   }
-  Fmq movedDirectories;
-  createJSON(data_batch, inodes, xattrs, projects, bulk, movedDirectories);
+  const IndexedMap indexed = getIndexed(data_batch, projects, projectsInode);
+  std::vector<MovedDirectory> movedDirectories;
+  createJSON(data_batch, inodes, xattrs, indexed, projects, bulk, movedDirectories);
   // Last, as this function runs again when RonDB fails it.
-  for (FsMutationRow& row : movedDirectories) {
+  for (MovedDirectory& moved : movedDirectories) {
+    FsMutationRow& row = moved.mRow;
     boost::shared_ptr<WalkProgress> progress = row.mWalk;
     row.mWalk.reset();
-    mWalker->directoryMoved(row.mInodeId, row.mDatasetINodeId, mFSLogTable.getLogRemovalHandler(row), progress);
+    mWalker->directoryMoved(row.mInodeId, moved.mDatasetId, mFSLogTable.getLogRemovalHandler(row), progress);
   }
 }
 
+boost::optional<int> FsMutationsDataReader::projectOf(Int64 datasetINodeId, DatasetProjects& projects,
+    const INodeRow& projectsInode) {
+  DatasetProjects::iterator known = projects.find(datasetINodeId);
+  if (known == projects.end()) {
+    known = projects.emplace(datasetINodeId, DatasetProjectSCache::getInstance().loadDatasetFromInode(datasetINodeId,
+        mNdbConnection.hopsConnection, mInodesTable, mNdbConnection.hopsworksConnection, mProjectTable, mDatasetTable,
+        projectsInode)).first;
+  }
+  return known->second;
+}
+
+// The files of the batch that have a document now, for the rows that say nothing of it: the row of a file that left can
+// come after the row of its return.
+FsMutationsDataReader::IndexedMap FsMutationsDataReader::getIndexed(Fmq* data_batch, DatasetProjects& projects,
+    const INodeRow& projectsInode) {
+  std::vector<Int64> ids;
+  for (FsMutationRow& row : *data_batch) {
+    if (row.mOperation == FsDelete || row.isXAttrOperation() || (mHopsworksEnabled && !projects[row.mDatasetINodeId])) {
+      ids.push_back(row.mInodeId);
+    }
+  }
+  IndexedMap indexed;
+  Directories directories;
+  for (const auto& inode : mInodesTable.getByInodeIds(mNdbConnection.hopsConnection, ids)) {
+    if (boost::optional<Int64> dataset = indexedDatasetOf(inode.second, directories, projects, projectsInode)) {
+      indexed.emplace(inode.first, Indexed{inode.second, *dataset});
+    }
+  }
+  return indexed;
+}
+
+// HopsFS logs a file's changes under the nearest directory above it with metadata on.
+boost::optional<Int64> FsMutationsDataReader::indexedDatasetOf(INodeRow inode, Directories& directories,
+    DatasetProjects& projects, const INodeRow& projectsInode) {
+  for (int depth = 0; !inode.mMetaEnabled; depth++) {
+    Directories::iterator above = directories.find(inode.mParentId);
+    if (above == directories.end()) {
+      above = directories.emplace(inode.mParentId,
+          mInodesTable.getByInodeId(mNdbConnection.hopsConnection, inode.mParentId)).first;
+    }
+    // HopsFS's own path depth limit; a longer way up means a broken chain.
+    if (above->second.mId != inode.mParentId || depth >= 1000) {
+      return boost::none;
+    }
+    inode = above->second;
+  }
+  if (mHopsworksEnabled && !projectOf(inode.mId, projects, projectsInode)) {
+    return boost::none;
+  }
+  return inode.mId;
+}
+
 void FsMutationsDataReader::createJSON(Fmq* pending, INodeMap& inodes,
-    XAttrMap& xattrs, DatasetProjects& projects, eBulk& bulk, Fmq& movedDirectories) {
+    XAttrMap& xattrs, const IndexedMap& indexed, DatasetProjects& projects, eBulk& bulk,
+    std::vector<MovedDirectory>& movedDirectories) {
   for (Fmq::iterator it = pending->begin(); it != pending->end(); ++it) {
     FsMutationRow row = *it;
+    const IndexedMap::const_iterator document = indexed.find(row.mInodeId);
+    const bool hasDocument = document != indexed.end();
+    // The file was outside the datasets for a while. HopsFS logs no change for its document then, so all of it is
+    // written again.
+    bool returned = false;
     if (mHopsworksEnabled && !projects[row.mDatasetINodeId]) {
-      if (row.mWalk || movedOutOfDeletedDataset(row)) {
-        // The rows of the move decide about the document, which may be in another dataset by now.
+      if (row.mWalk || (hasDocument && !row.isINodeOperation())) {
+        // It moved to a dataset with a document for it, and the rows of the move decide about that.
         bulk.push(mFSLogTable.getLogRemovalHandler(row), row.mInodeId, row.mEventCreationTime, "");
         continue;
       }
-      // Outside a project's own datasets (DatasetRow::isIndexed). Deleting rather than dropping
-      // the event also removes a document an older ePipe indexed for the file.
-      LOG_DEBUG("Dataset " << row.mDatasetINodeId << " is not indexed, deleting " << row.mInodeId);
-      bulk.push(mFSLogTable.getLogRemovalHandler(row), row.mInodeId, row.mEventCreationTime,
-                INodeRow::to_delete_json(mSearchIndex, row.mInodeId));
-      continue;
+      if (!hasDocument) {
+        // Outside a project's own datasets (DatasetRow::isIndexed). Deleting rather than dropping
+        // the event also removes a document an older ePipe indexed for the file.
+        LOG_DEBUG("Dataset " << row.mDatasetINodeId << " is not indexed, deleting " << row.mInodeId);
+        bulk.push(mFSLogTable.getLogRemovalHandler(row), row.mInodeId, row.mEventCreationTime,
+                  INodeRow::to_delete_json(mSearchIndex, row.mInodeId));
+        continue;
+      }
+      returned = true;
     }
     if (row.isINodeOperation()) {
-      if (!row.requiresReadingINode()) {
-        bulk.push(mFSLogTable.getLogRemovalHandler(row), row.mInodeId, row.mEventCreationTime,
-                INodeRow::to_delete_json(mSearchIndex, row.mInodeId));
-        continue;
+      if (!returned && !row.requiresReadingINode()) {
+        if (!hasDocument) {
+          bulk.push(mFSLogTable.getLogRemovalHandler(row), row.mInodeId, row.mEventCreationTime,
+                  INodeRow::to_delete_json(mSearchIndex, row.mInodeId));
+          continue;
+        }
+        returned = true;
       }
 
       INodeRow inode;
-      if (inodes.find(row.mInodeId) != inodes.end()) {
+      if (returned) {
+        inode = document->second.mInode;
+      } else if (inodes.find(row.mInodeId) != inodes.end()) {
         inode = inodes[row.mInodeId];
       } else {
         // Renamed since the row was written, or deleted.
@@ -97,8 +159,8 @@ void FsMutationsDataReader::createJSON(Fmq* pending, INodeMap& inodes,
       Int64 datasetINodeId = DONT_EXIST_INT();
       int projectId = DONT_EXIST_INT();
       if (mHopsworksEnabled) {
-        datasetINodeId = row.mDatasetINodeId;
-        projectId = *projects[row.mDatasetINodeId];
+        datasetINodeId = returned ? document->second.mDatasetId : row.mDatasetINodeId;
+        projectId = *projects[datasetINodeId];
         boost::optional<Place> place = mInodesTable.place(mNdbConnection.hopsConnection, inode, datasetINodeId);
         if (!place) {
           // It left the dataset since. HopsFS logs that for each file, and those rows decide about its document.
@@ -107,9 +169,12 @@ void FsMutationsDataReader::createJSON(Fmq* pending, INodeMap& inodes,
         }
         inode.mPlace = *place;
       }
+      if (returned) {
+        bulk.push(nullptr, row.mInodeId, row.mEventCreationTime, INodeRow::to_delete_json(mSearchIndex, row.mInodeId));
+      }
       // A file or folder moved in from a dataset ePipe does not follow already holds xattrs, of which no xattr
       // event follows.
-      if (row.mOperation != FsUpdate && inode.has_xattrs()) {
+      if ((returned || row.mOperation != FsUpdate) && inode.has_xattrs()) {
         XAttrVec current = mXAttrTable.getByInodeId(mNdbConnection.hopsConnection, row.mInodeId);
         for (XAttrRow& x : current) {
           if (isPlainXAttr(x.mNamespace, x.mName)) {
@@ -119,17 +184,19 @@ void FsMutationsDataReader::createJSON(Fmq* pending, INodeMap& inodes,
         bulk.push(nullptr, row.mInodeId, row.mEventCreationTime, tagsUpdateJson(mSearchIndex, row.mInodeId, current));
       }
       // HopsFS logs a rename within a dataset for the directory alone, while the place of all below it changes.
-      bool walk = mHopsworksEnabled && row.mOperation == FsRename && inode.mIsDir && inode.mId != datasetINodeId;
+      bool walk = mHopsworksEnabled && (returned || row.mOperation == FsRename) && inode.mIsDir
+          && inode.mId != datasetINodeId;
       if (walk) {
         row.mWalk = boost::make_shared<WalkProgress>();
         row.mWalk->sent(1);
-        movedDirectories.push_back(row);
+        movedDirectories.push_back(MovedDirectory{row, datasetINodeId});
       }
       bulk.push(mFSLogTable.getLogRemovalHandler(row), row.mInodeId, row.mEventCreationTime,
                 inode.to_create_json(mSearchIndex, datasetINodeId, projectId));
       LOG_DEBUG("handling mutation row json " << row.getPKStr() << " - end");
     } else if (row.isXAttrOperation()) {
-      if (row.mOperation != XAttrAddAll && row.getNamespace() != USER_XATTR_NAMESPACE) {
+      // An update would give a file that was deleted or left a document again.
+      if (!hasDocument || (row.mOperation != XAttrAddAll && row.getNamespace() != USER_XATTR_NAMESPACE)) {
         bulk.push(mFSLogTable.getLogRemovalHandler(row), row.mInodeId, row.mEventCreationTime, "");
         continue;
       }
@@ -142,8 +209,14 @@ void FsMutationsDataReader::createJSON(Fmq* pending, INodeMap& inodes,
       }
 
       if (!row.requiresReadingXAttr()) {
-        //handle delete xattr
-        bulk.push(mFSLogTable.getLogRemovalHandler(row), row.mInodeId, row.mEventCreationTime, XAttrRow::to_delete_json(mSearchIndex, row));
+        std::string json = XAttrRow::to_delete_json(mSearchIndex, row);
+        for (XAttrRow& x : mXAttrTable.getByInodeId(mNdbConnection.hopsConnection, row.mInodeId)) {
+          if (x.mNamespace == row.getNamespace() && x.mName == row.getXAttrName()) {
+            // Set again since.
+            json = x.to_upsert_json(mSearchIndex, XAttrUpdate);
+          }
+        }
+        bulk.push(mFSLogTable.getLogRemovalHandler(row), row.mInodeId, row.mEventCreationTime, json);
         continue;
       }
 
@@ -195,14 +268,6 @@ void FsMutationsDataReader::createJSON(Fmq* pending, INodeMap& inodes,
       bulk.push(mFSLogTable.getLogRemovalHandler(row), row.mInodeId, row.mEventCreationTime, "");
     }
   }
-}
-
-// Whether the inode of a row whose dataset is gone still exists: it moved elsewhere before the dataset was deleted.
-bool FsMutationsDataReader::movedOutOfDeletedDataset(const FsMutationRow& row) {
-  Ndb* hops = mNdbConnection.hopsConnection;
-  return row.mOperation != FsDelete
-      && mInodesTable.getByInodeId(hops, row.mDatasetINodeId).mId != row.mDatasetINodeId
-      && mInodesTable.getByInodeId(hops, row.mInodeId).mId == row.mInodeId;
 }
 
 FsMutationsDataReader::~FsMutationsDataReader() {

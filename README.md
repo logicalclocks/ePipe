@@ -59,10 +59,12 @@ Delivery
 | at start | rows written while ePipe was down |
 | RonDB reports an epoch as inconsistent, or a data node failed | events may be lost |
 | ePipe's event buffer passes `eventbuffer_max_mb` | RonDB drops events; ePipe subscribes again on a new event buffer |
+| no epoch has come for 60 s, which otherwise happens ten times a second | RonDB's client waits for an epoch that a data node did not send in full before it stopped; ePipe subscribes again |
+| the table has a row of an earlier epoch that never came as an event, for which ePipe looks every 60 s | RonDB does not report every event it loses, as when a data node of several stops; `epipe_fs_missed_events_total` counts these rows |
 | RonDB failed as a whole | ePipe waits, reconnects and subscribes again, unless RonDB was initially restarted (see below) |
 | `max_pending_events` rows are already in the pipeline | memory stays bounded; the rest wait in the table |
 
-The hand-over between the table and events is cut at a global checkpoint (GCI): rows of earlier GCIs come from the table, events of later ones are held and passed on after it, so a file's changes reach OpenSearch in the order HopsFS logged them. Delivery is at least once: a change whose document was sent but whose log row was not yet deleted when ePipe stopped is sent again.
+The hand-over between the table and events is cut at a global checkpoint (GCI): rows of earlier GCIs come from the table, events of later ones are held and passed on after it, so a file's changes reach OpenSearch in the order HopsFS logged them. Only a row whose event RonDB lost comes after newer rows of its file. ePipe writes a document from what RonDB holds of the file when it handles the row, so a late row does not bring back what has changed since. Delivery is at least once: a change whose document was sent but whose log row was not yet deleted when ePipe stopped is sent again.
 
 `elastic_concurrency` bulk requests are in flight at once. A document's events always take the same request lane, so its requests go one after another.
 

@@ -30,11 +30,12 @@
 
 class HopsworksOpsLogTailer : public TableTailer<HopsworksOpRow> {
 public:
-  // indexDatasetFiles writes the documents of a dataset's files that exist before its Add is read, and returns once
-  // OpenSearch has them: Hopsworks adds a dataset when it turns search on for one that already holds files.
+  // indexDataset tells whether the directory of a dataset exists. For an Add it first writes the documents of the files
+  // that are in it, and returns once OpenSearch has them: Hopsworks adds a dataset when it turns search on for one that
+  // already holds files.
   HopsworksOpsLogTailer(Ndb* ndb, const int poll_maxTimeToWait, const Barrier barrier, CatchUpConf catchUp,
           ProjectsElasticSearch* elastic, const int lru_cap, const std::string search_index,
-          std::function<void(Int64)> indexDatasetFiles);
+          std::function<bool(Int64, bool)> indexDataset);
 
   virtual ~HopsworksOpsLogTailer();
 private:
@@ -49,7 +50,7 @@ private:
   ProjectTable mProjectTable;
   DatasetTable mDatasetTable;
   std::string mSearchIndex;
-  std::function<void(Int64)> mIndexDatasetFiles;
+  std::function<bool(Int64, bool)> mIndexDataset;
 };
 
 #endif /* HOPSWORKSOPSLOGTAILER_H */
