@@ -56,6 +56,7 @@ private:
   // Whether all data nodes were away while this process ran.
   std::atomic<bool> mAway;
   std::atomic<bool> mFollowing;
+  std::atomic<Uint64> mMissed;
   EventLogTailer* mTailer;
   EventPublisher* mPublisher;
   boost::thread mHttpServerThread;

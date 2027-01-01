@@ -95,12 +95,12 @@ def check_types(records):
 
 
 def check_stream(records, written, options):
-    """The first copy of each event comes in order, and none is missing."""
+    """The first copy of each event comes in order, unless events may come late, and none is missing."""
     failures = []
     partitions = {}
     highest = {}
     seen = {}
-    repeats = overflows = 0
+    repeats = overflows = late = 0
     for partition, key, event in read(records):
         if event["type"] == "overflow":
             overflows += 1
@@ -110,6 +110,8 @@ def check_stream(records, written, options):
             failures.append(f"file {key} in partitions {partition} and {partitions[key]}")
         if event["sequence"] in seen.setdefault(key, set()):
             repeats += 1
+        elif event["sequence"] < highest.get(key, 0) and "late" in options:
+            late += 1
         elif event["sequence"] < highest.get(key, 0):
             failures.append(f"file {key}: {event['sequence']} after {highest[key]}")
         seen[key].add(event["sequence"])
@@ -127,7 +129,7 @@ def check_stream(records, written, options):
         failures.append(f"{repeats} repeats")
     if bool(overflows) != ("overflow" in options):
         failures.append(f"{overflows} overflows")
-    return failures, f"{changes} changes published in order, {repeats} events more than once"
+    return failures, f"{changes} changes published, {late} of them late, {repeats} events more than once"
 
 
 if sys.argv[1] == "types":

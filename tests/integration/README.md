@@ -56,7 +56,15 @@ all the time check that each change has its event and that the first copies of a
 | `rondb` | all data nodes killed: the active instance exits, and an overflow goes to every partition of both topics |
 | `shared` | two pods with a process for each service: `events` moves to the second one and stays there, and comes back when that pod is gone |
 
-`events.sh 1` runs the first five and `events.sh 2` the others.
+`events.sh 1` runs the first five and `events.sh 2` the others. `events.sh 3` starts a cluster with three data nodes that
+hold the same data, and checks that each change has its event, which can be late:
+
+| Scenario | Checks |
+|----------|--------|
+| `killed` | one data node is killed |
+| `stopped` | another one is stopped while the first is down. RonDB 26.10.3 loses changes then |
+| `back` | both start again |
+| `rolling` | the three are stopped and started one after the other |
 
 ## Inputs
 

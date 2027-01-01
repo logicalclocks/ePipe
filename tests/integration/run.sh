@@ -677,7 +677,7 @@ expect_log restart "hdfs_metadata_log caught up (cluster failure)" "the tailer s
 
 echo "== Scenario initial: RonDB initially restarted while ePipe runs, then restored from a backup"
 "$RONDB_DIR/bin/ndb_mgm" -c "$CS" -e "START BACKUP 1 WAIT COMPLETED" > "$WORK/logs/backup.out" 2>&1
-cp -r "$WORK/ndbd/BACKUP/BACKUP-1" "$WORK/backup-1"
+cp -r "$WORK/ndbd1/BACKUP/BACKUP-1" "$WORK/backup-1"
 start_epipe initial "hopsworks = true" "fs_mutations_tu = 100" "fs_mutations_tu = 10" "fs_mutations_tu = 2"
 pkill -9 -f "ndbmtd --ndb-connectstring=$CS" || true
 sleep 5

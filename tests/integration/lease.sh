@@ -223,8 +223,8 @@ within 10000 "a candidate is ready" candidate_ready b
 pkill -9 -f "ndbmtd --ndb-connectstring=$CS" || true
 sleep 9
 check "no instance is active" [ "$(metric a epipe_active)$(metric b epipe_active)" = 00 ]
-"$RONDB_DIR/bin/ndbmtd" --ndb-connectstring="$CS" --ndb-nodeid=1 >/dev/null
-"$RONDB_DIR/bin/ndb_waiter" -c "$CS" --timeout=300 >/dev/null
+start_node 1
+wait_for_nodes
 one_active() { [ "$(($(metric a epipe_active || echo 0) + $(metric b epipe_active || echo 0)))" = 1 ]; }
 within 40000 "one instance is active again" one_active
 sleep 3

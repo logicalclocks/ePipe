@@ -140,7 +140,7 @@ A rule covers a directory of a dataset with all below it, for some types of even
 `user` is missing when HopsFS made the change by itself.
 
 * The events of a file go to one partition, in the order of its changes. Kafka acknowledges each on all in-sync replicas.
-* Delivery is at least once. After a takeover or a restart, events that were on their way come again, with the same `id`. The first copy of each event is in order, so a consumer that skips an event whose `sequence` is not higher than the last one of that `inode` sees each event once.
+* Delivery is at least once. After a takeover or a restart, events that were on their way come again, with the same `id`. The first copy of each event is in order, save for one that RonDB did not deliver to ePipe: it comes up to some minutes late, after newer events of its `inode`, with its lower `sequence`. So a consumer skips the events whose `id` it has seen lately, not those with a `sequence` below the last one, and takes an event with a lower `sequence` as news of the past.
 * While Kafka is away, rows wait in the log. Past `dfs.namenode.file-events.max-waiting` rows HopsFS leaves changes out and notes an overflow for their dataset, as a row with inode 0. ePipe sends an `overflow` for it to every partition of the dataset's topics. A consumer that receives one forgets the sequence numbers it has seen.
 * When Kafka refuses an event for good, as for a topic that was deleted, ePipe notes an overflow in its place. It tries to send that one every 10 s, for as long as the dataset has a rule. The events of other topics go on.
 * When all data nodes of RonDB were away at once, the last changes may be lost, and HopsFS may give the same sequence numbers again. ePipe notes an overflow for every dataset with rules, and exits to start again with an empty memory. After a restore from a backup, or when ePipe was down as well, this does the same:
@@ -165,6 +165,7 @@ ON DUPLICATE KEY UPDATE size = 0;
 | `epipe_events_published_total`, `epipe_events_refused_total` | events that Kafka has taken, and refused |
 | `epipe_events_overflows_total`, `epipe_events_overflows_waiting` | overflows sent, and still to be sent |
 | `epipe_events_following_log` | 1 while ePipe follows the log's events |
+| `epipe_events_missed_total` | rows that ePipe found in the log because RonDB never delivered their events |
 
 The index and the file system
 =============================

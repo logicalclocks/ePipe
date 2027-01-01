@@ -24,12 +24,13 @@ EventService::EventService(const char* connection_string, const char* database_n
 : ClusterConnectionBase(connection_string, database_name, meta_database_name), mConfig(config),
   mLease(new Lease([this]() { return create_ndb_connection(mMetaDatabaseName); }, "events", config.mInstance, "search",
                    config.mLeaseTimes)),
-  mActive(false), mAway(false), mFollowing(false) {
+  mActive(false), mAway(false), mFollowing(false), mMissed(0) {
   Admission* admission = new Admission(config.mMaxPendingEvents);
   const auto newEventNdb = [this]() { return create_event_ndb_connection(mDatabaseName, mConfig.mEventBufferMaxMB); };
   mTailer = new EventLogTailer(newEventNdb(), config.mPollMaxTimeToWait, config.mBarrier,
       CatchUpConf{create_ndb_connection(mDatabaseName), admission, static_cast<size_t>(config.mMaxPendingEvents / 2),
-                  newEventNdb, [this](bool following) { mFollowing = following; }});
+                  newEventNdb, [this](bool following) { mFollowing = following; },
+                  [this](size_t rows) { mMissed += rows; }});
   mPublisher = new EventPublisher(config.mKafka, mTailer, admission,
       [this]() { return create_ndb_connection(mDatabaseName); },
       [this]() { return create_ndb_connection(mMetaDatabaseName); });
@@ -100,5 +101,6 @@ void EventService::noteOverflows() {
 }
 
 std::string EventService::getMetrics() {
-  return std::string("epipe_events_following_log ") + (mFollowing ? "1" : "0") + "\n";
+  return std::string("epipe_events_following_log ") + (mFollowing ? "1" : "0") + "\n"
+      + "epipe_events_missed_total " + std::to_string(mMissed) + "\n";
 }

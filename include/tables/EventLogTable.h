@@ -104,6 +104,11 @@ public:
     return key(row);
   }
 
+  // EventPublisher looks for the overflows by itself.
+  bool staysInLog(const EventRow& row) const override {
+    return row.mOperation == FileOverflow;
+  }
+
   // Deletes the rows, and notes an overflow for each of the datasets in the same transaction. Rows that are gone
   // already are fine. Only the holder of the lease may delete rows; an overflow too many does no harm.
   void remove(Ndb* ndb, const std::vector<EventRow>& rows, const std::set<Int64>& overflows, Int64 now) {

@@ -1,12 +1,14 @@
 #!/bin/bash
 # End-to-end test of the service that publishes file events, against a throwaway single-node RonDB cluster and Kafka in
-# docker. See README.md for the inputs. With 1 or 2 as its argument it runs that half of the scenarios.
+# docker. See README.md for the inputs. With 1 or 2 as its argument it runs that half of the scenarios, and with 3 those
+# for which the cluster has three data nodes.
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 PORT=${PORT:-43186}
 PART=${1:-all}
 API_HEARTBEAT=1500
+[ "$PART" != 3 ] || NODES=3
 source "$HERE/cluster.sh"
 KAFKA_PORT=$((PORT + 8))
 KAFKA=epipe-test-kafka-$PORT
@@ -90,6 +92,14 @@ active() { [ "$(metric "$1" epipe_active)" = 1 ]; }
 candidate_ready() { [ "$(metric "$1" epipe_candidate_ready)" = 1 ]; }
 log_rows() { sql -N -e "select count(*) from hops.hdfs_event_log ${1:-}" 2>/dev/null; }
 log_empty() { [ "$(log_rows)" = 0 ]; }
+node_is() { "$RONDB_DIR/bin/ndb_mgm" -c "$CS" -e "$1 status" | grep -q "$2"; }
+changes() { sql -N hops -e "select count(*) from test_written"; }
+# Passes when the writer's changes still arrive in RonDB.
+still_written() {
+  local before; before=$(changes)
+  sleep 1
+  [ "$(changes)" -gt "$before" ]
+}
 no_events_left() { [ "$(log_rows 'where operation <> 6')" = 0 ]; }
 no_event_of_other() { [ "$(log_rows 'where dataset_id = 40')" = 0 ]; }
 overflows() { grep -c '"type":"overflow"' "$RECORDS" || true; }
@@ -135,7 +145,7 @@ scenario() {
 # Stops the writer, waits until the log is empty, and compares the events in Kafka with the changes.
 settle() {
   stop_writer
-  within 20000 "every event published" log_empty
+  within "${SETTLE_MS:-20000}" "every event published" log_empty
   sleep 1
   sql -N hops -e "select inode, seq from test_written" > "$WORK/written.tsv"
   python3 -I "$HERE/events_check.py" stream "$RECORDS" "$WORK/written.tsv" "$@" || FAILED=1
@@ -157,7 +167,7 @@ create_topic events-other 2 &
 wait %1 %2
 read_topics events-demo events-other
 
-if [ "$PART" != 2 ]; then
+if [ "$PART" = 1 ] || [ "$PART" = all ]; then
 scenario "types: each kind of change, and which rules it matches"
 at=1767087175120
 {
@@ -248,7 +258,7 @@ settle
 signal a KILL; gone a
 fi
 
-if [ "$PART" != 1 ]; then
+if [ "$PART" = 2 ] || [ "$PART" = all ]; then
 start a
 within 8000 "an instance is active" active a
 start b
@@ -294,8 +304,8 @@ within 10000 "a candidate is ready" candidate_ready a
 sleep 1
 pkill -9 -f "ndbmtd --ndb-connectstring=$CS" || true
 sleep 5
-"$RONDB_DIR/bin/ndbmtd" --ndb-connectstring="$CS" --ndb-nodeid=1 >/dev/null
-"$RONDB_DIR/bin/ndb_waiter" -c "$CS" --timeout=300 >/dev/null
+start_node 1
+wait_for_nodes
 # As Kubernetes does with a container that exits.
 ( for _ in $(seq 1 60); do kill -0 "${PIDS[a]}" 2>/dev/null || exit 0; sleep 0.5; done; exit 1 ) || true
 check "the active instance exits, to start with an empty memory" bash -c "! kill -0 ${PIDS[a]} 2>/dev/null"
@@ -328,6 +338,56 @@ signal as KILL; signal a KILL; gone as; gone a
 within 18000 "the second pod does both when the first is gone" active bs
 check "events as before" active b
 settle
+fi
+
+if [ "$PART" = 3 ]; then
+# Longer than ePipe takes to notice that events are missing or that none come.
+SETTLE_MS=130000
+start a
+within 8000 "the only instance is active" active a
+
+scenario "killed: one data node of three fails while files change"
+start_writer
+sleep 2
+check "changes before the failure" still_written
+pkill -9 -f "ndbmtd --ndb-connectstring=$CS --ndb-nodeid=3" || true
+within 15000 "the node is gone" node_is 3 "not connected"
+sleep 4
+check "changes after the failure" still_written
+settle late
+
+scenario "stopped: another one stops while the first is down"
+start_writer
+sleep 2
+check "changes before the stop" still_written
+"$RONDB_DIR/bin/ndb_mgm" -c "$CS" -e "2 stop" > /dev/null
+check "both nodes are gone" eval 'node_is 2 "not connected" && node_is 3 "not connected"'
+sleep 2
+check "changes after the stop" still_written
+settle late
+
+scenario "back: both start again, and take back what they send"
+start_writer
+start_node 2
+start_node 3
+wait_for_nodes
+check "both nodes are back" eval 'node_is 2 started && node_is 3 started'
+sleep 1
+check "changes after the start" still_written
+settle late
+
+scenario "rolling: each stops and starts again while the others run"
+start_writer
+for node in 1 2 3; do
+  "$RONDB_DIR/bin/ndb_mgm" -c "$CS" -e "$node stop" > /dev/null
+  check "node $node is gone" node_is "$node" "not connected"
+  check "changes without it" still_written
+  start_node "$node"
+  wait_for_nodes
+done
+settle late
+check "the instance ran all the time" active a
+signal a KILL; gone a
 fi
 
 [ "$FAILED" = 0 ] && echo "== ALL PASSED" || echo "== FAILURES, logs in $WORK/logs"

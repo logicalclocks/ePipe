@@ -1,5 +1,5 @@
-# A throwaway single-node RonDB cluster with the schemas of HopsFS and Hopsworks, and helpers for scenarios with several
-# instances of ePipe, for the tests to source.
+# A throwaway RonDB cluster with the schemas of HopsFS and Hopsworks, and helpers for scenarios with several instances of
+# ePipe, for the tests to source. It has one data node, or NODES that all hold the same data.
 # See README.md for the inputs.
 : "${RONDB_DIR:?set RONDB_DIR to an extracted RonDB release tarball}"
 : "${HOPS_SCHEMA_DIR:?set HOPS_SCHEMA_DIR to the schema/ directory of hops-metadata-dal-impl-ndb-enterprise}"
@@ -7,6 +7,7 @@
 EPIPE=${EPIPE:-$HERE/../../build/ePipe}
 WORK=${WORK:-$HERE/work}
 PORT=${PORT:-41186}
+NODES=${NODES:-1}
 MGM_PORT=$PORT
 NDBD_PORT=$((PORT + 1))
 MYSQL_PORT=$((PORT + 2))
@@ -15,17 +16,21 @@ CS=127.0.0.1:$MGM_PORT
 EPIPE_LIBS=$RONDB_DIR/lib${KAFKA_LIB_DIR:+:$KAFKA_LIB_DIR}
 
 rm -rf "$WORK"
-mkdir -p "$WORK"/{mgmd,ndbd,mysqld,logs}
+mkdir -p "$WORK"/{mgmd,mysqld,logs}
 
 sql() { "$RONDB_DIR/bin/mysql" -uroot -h127.0.0.1 -P"$MYSQL_PORT" "$@"; }
 
+start_node() { local node=$1; shift; "$RONDB_DIR/bin/ndbmtd" --ndb-connectstring="$CS" --ndb-nodeid="$node" "$@" > /dev/null; }
+wait_for_nodes() { "$RONDB_DIR/bin/ndb_waiter" -c "$CS" --timeout=300 > /dev/null; }
+
 start_cluster() {
+  local node
   echo "== Starting RonDB $("$RONDB_DIR/bin/ndb_mgmd" --version | head -1)"
   cat > "$WORK/config.ini" <<EOF
 [ndbd default]
-NoOfReplicas=1
+NoOfReplicas=$NODES
 AutomaticMemoryConfig=0
-DataMemory=700M
+DataMemory=$((NODES > 1 ? 400 : 700))M
 DiskPageBufferMemory=64M
 SharedGlobalMemory=300M
 TransactionMemory=200M
@@ -36,8 +41,7 @@ MaxNoOfOrderedIndexes=2048
 MaxNoOfUniqueHashIndexes=1024
 MaxNoOfTriggers=8000
 MaxDMLOperationsPerTransaction=12000
-NumCPUs=4
-ServerPort=$NDBD_PORT
+NumCPUs=$((NODES > 1 ? 2 : 4))
 # Tolerate a loaded build machine instead of shutting the node down.
 TimeBetweenWatchDogCheck=30000
 HeartbeatIntervalDbApi=${API_HEARTBEAT:-5000}
@@ -46,10 +50,11 @@ NodeId=65
 HostName=127.0.0.1
 PortNumber=$MGM_PORT
 DataDir=$WORK/mgmd
-[ndbd]
-NodeId=1
-HostName=127.0.0.1
-DataDir=$WORK/ndbd
+$(for node in $(seq "$NODES"); do
+    mkdir -p "$WORK/ndbd$node"
+    printf '[ndbd]\nNodeId=%s\nHostName=127.0.0.1\nServerPort=%s\nDataDir=%s\n' \
+      "$node" $((node == 1 ? NDBD_PORT : PORT + 20 + node)) "$WORK/ndbd$node"
+  done)
 [mysqld]
 NodeId=67
 HostName=127.0.0.1
@@ -76,9 +81,9 @@ performance_schema=0
 EOF
   "$RONDB_DIR/bin/ndb_mgmd" -f "$WORK/config.ini" --configdir="$WORK/mgmd" --initial --ndb-nodeid=65
   sleep 2
-  "$RONDB_DIR/bin/ndbmtd" --ndb-connectstring="$CS" --ndb-nodeid=1 --initial
+  for node in $(seq "$NODES"); do start_node "$node" --initial; done
   "$RONDB_DIR/bin/mysqld" --defaults-file="$WORK/my.cnf" --initialize-insecure
-  "$RONDB_DIR/bin/ndb_waiter" -c "$CS" --timeout=300 >/dev/null
+  wait_for_nodes
   "$RONDB_DIR/bin/mysqld" --defaults-file="$WORK/my.cnf" --daemonize >/dev/null
   for _ in $(seq 1 60); do sql -e "select 1" >/dev/null 2>&1 && break; sleep 2; done
 
