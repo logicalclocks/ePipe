@@ -98,6 +98,10 @@ public:
       out << "HopsworksLog (ops_log) Key (id=" << mPK << ")";
       return out.str();
     }
+
+    std::string getPKStr() const override {
+      return std::to_string(mPK);
+    }
   };
 
   HopsworksOpsLogTable() : DBWatchTable("ops_log") {
@@ -125,7 +129,8 @@ public:
     return row;
   }
 
-  void removeLogs(Ndb* connection, std::vector<const LogHandler*>& logrh) {
+  // The handlers are of rows of this table.
+  void removeLogs(Ndb* connection, const std::vector<const LogHandler*>& logrh) {
     try{
       removeLogsOneTransaction(connection, logrh);
     }catch(NdbTupleDidNotExist& e){
@@ -152,17 +157,15 @@ public:
     return new HopsworksLogHandler(row.mId);
   }
 
+protected:
+  Int64 getIndexKey(const HopsworksOpRow& row) override {
+    return row.mId;
+  }
+
 private:
-  void removeLogsOneTransaction(Ndb *connection, std::vector<const LogHandler *> &logrh){
+  void removeLogsOneTransaction(Ndb *connection, const std::vector<const LogHandler*>& logrh){
     start(connection);
     for (auto log : logrh){
-      if (log == nullptr){
-        continue;
-      }
-      if (log->getType() != LogType::HOPSWORKSLOG){
-        continue;
-      }
-
       const HopsworksLogHandler *hopsworksLogHandler = static_cast<const HopsworksLogHandler *>(log);
 
       doDelete(hopsworksLogHandler->mPK);
@@ -171,15 +174,8 @@ private:
     end();
   }
 
-  void removeLogsMultiTransactions(Ndb *connection, std::vector<const LogHandler *>& logrh){
+  void removeLogsMultiTransactions(Ndb *connection, const std::vector<const LogHandler*>& logrh){
     for (auto log : logrh){
-      if (log == nullptr){
-        continue;
-      }
-      if (log->getType() != LogType::HOPSWORKSLOG){
-        continue;
-      }
-
       const HopsworksLogHandler *hopsworksLogHandler = static_cast<const HopsworksLogHandler *>(log);
       removeLog(connection, hopsworksLogHandler->mPK);
     }

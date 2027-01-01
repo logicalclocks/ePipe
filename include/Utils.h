@@ -35,6 +35,37 @@ struct MConn {
 };
 
 namespace Utils {
+
+  // The text with every byte that is not part of valid UTF-8 replaced by U+FFFD. OpenSearch refuses JSON that is not
+  // UTF-8, and HopsFS keeps whatever bytes a user stores in an xattr.
+  inline static std::string validUtf8(const std::string& text) {
+    std::string out;
+    const size_t size = text.size();
+    size_t copied = 0;
+    size_t i = 0;
+    while (i < size) {
+      const unsigned char first = text[i];
+      size_t length = first < 0x80 ? 1 : first >= 0xC2 && first <= 0xDF ? 2 : (first & 0xF0) == 0xE0 ? 3
+          : first >= 0xF0 && first <= 0xF4 ? 4 : 0;
+      bool valid = length > 0 && i + length <= size;
+      for (size_t j = 1; valid && j < length; j++) {
+        valid = (static_cast<unsigned char>(text[i + j]) & 0xC0) == 0x80;
+      }
+      if (valid && length > 2) {
+        const unsigned char second = text[i + 1];
+        // Overlong forms, surrogates and code points past U+10FFFF.
+        valid = !(first == 0xE0 && second < 0xA0) && !(first == 0xED && second > 0x9F)
+            && !(first == 0xF0 && second < 0x90) && !(first == 0xF4 && second > 0x8F);
+      }
+      if (valid) {
+        i += length;
+        continue;
+      }
+      out.append(text, copied, i - copied).append("\xEF\xBF\xBD");
+      copied = ++i;
+    }
+    return copied == 0 ? text : out.append(text, copied, std::string::npos);
+  }
   
   inline static ptime getCurrentTime() {
     //return boost::posix_time::microsec_clock::universal_time()

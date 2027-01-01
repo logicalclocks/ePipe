@@ -19,6 +19,11 @@
 
 #ifndef EPIPE_METRICSPROVIDER_H
 #define EPIPE_METRICSPROVIDER_H
+
+#include <sstream>
+#include <string>
+#include <vector>
+
 class MetricsProvider{
 public:
   virtual std::string getMetrics() = 0;

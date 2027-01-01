@@ -24,21 +24,8 @@
 #include "ProjectsElasticSearch.h"
 #include "HopsworksOpsLogTailer.h"
 #include "ClusterConnectionBase.h"
-#include "hive/TBLSTailer.h"
-#include "hive/SDSTailer.h"
-#include "hive/ISCHEMATailer.h"
-#include "hive/SERDESTailer.h"
-#include "hive/CDSTailer.h"
-#include "hive/DBSTailer.h"
-#include "hive/PARTTailer.h"
-#include "hive/IDXSTailer.h"
-#include "hive/SkewedLocTailer.h"
-#include "hive/SkewedValuesTailer.h"
 #include "http/server/HttpServer.h"
-#include "FileProvenanceElastic.h"
-#include "FileProvenanceElasticDataReader.h"
-#include "AppProvenanceElastic.h"
-#include "AppProvenanceElasticDataReader.h"
+#include "Lease.h"
 
 #include <boost/asio.hpp>
 #include <boost/bind/bind.hpp>
@@ -46,75 +33,66 @@
 class Notifier : public ClusterConnectionBase {
 public:
   Notifier(const char* connection_string, const char* database_name,
-          const char* meta_database_name, const char* hive_meta_database_name,
-          const TableUnitConf mutations_tu,const TableUnitConf provenance_tu,
+          const char* meta_database_name,
+          const TableUnitConf mutations_tu,
           const int poll_maxTimeToWait, const HttpClientConfig elastic_client_config, const bool hopsworks,
           const std::string elastic_search_index,
-          const std::string elastic_app_provenance_index,
           const int elastic_batch_size, const int elastic_issue_time,
-          const int lru_cap, const int prov_file_lru_cap, const int prov_core_lru_cap, const bool recovery, const bool stats,
-          Barrier barrier, const bool hiveCleaner, const std::string metricsServer);
+          const int lru_cap, const bool stats,
+          Barrier barrier, const bool reindex, const std::string metricsServer,
+          const int elastic_concurrency, const int max_pending_events, const int eventbuffer_max_mb,
+          const std::string instance);
   void start();
   virtual ~Notifier();
 
 private:
 
   const TableUnitConf mMutationsTU;
-  const TableUnitConf mFileProvenanceTU;
-  const TableUnitConf mAppProvenanceTU;
 
   const int mPollMaxTimeToWait;
   const HttpClientConfig mElasticClientConfig;
   const bool mHopsworksEnabled;
   const std::string mElasticSearchIndex;
-  const std::string mElasticAppProvenanceIndex;
   const int mElasticBatchsize;
   const int mElasticIssueTime;
   const int mLRUCap;
-  const int mProvFileLRUCap;
-  const int mProvCoreLRUCap;
-  const bool mRecovery;
   const bool mStats;
   const Barrier mBarrier;
-  const bool mHiveCleaner;
+  const bool mReindex;
   const std::string mMetricsServer;
+  const int mElasticConcurrency;
+  const int mMaxPendingEvents;
+  const int mEventBufferMaxMB;
+
+  Lease* mLease;
 
   ProjectsElasticSearch* mProjectsElasticSearch;
 
   FsMutationsTableTailer* mFsMutationsTableTailer;
   FsMutationsDataReaders* mFsMutationsDataReaders;
   FsMutationsBatcher* mFsMutationsBatcher;
+  SubtreeWalker* mSubtreeWalker;
 
   HopsworksOpsLogTailer* mhopsworksOpsLogTailer;
 
-  FileProvenanceTableTailer* mFileProvenanceTableTailer;
-  FileProvenanceElasticDataReaders* mFileProvenanceElasticDataReaders;
-  RCBatcher<FileProvenanceRow, SConn>* mFileProvenanceBatcher;
-  FileProvenanceElastic* mFileProvenanceElastic;
-
-  AppProvenanceTableTailer* mAppProvenanceTableTailer;
-  AppProvenanceElasticDataReaders* mAppProvenanceElasticDataReaders;
-  RCBatcher<AppProvenanceRow, SConn>* mAppProvenanceBatcher;
-  AppProvenanceElastic* mAppProvenanceElastic;
-
-  TBLSTailer* mTblsTailer;
-  SDSTailer* mSDSTailer;
-  ISCHEMATailer* mISCHEMATailer;
-  SERDESTailer* mSERDESTailer;
-  CDSTailer* mCDSTailer;
-  DBSTailer* mDBSTailer;
-  PARTTailer* mPARTTailer;
-  IDXSTailer* mIDXSTailer;
-  SkewedLocTailer* mSkewedLocTailer;
-  SkewedValuesTailer* mSkewedValuesTailer;
-
   HttpServer* mHttpServer;
+  boost::thread mHttpServerThread;
   MetricsProviders* mMetricsProviders;
   void setup();
+  /*
+   * Waits until RonDB holds a formatted HopsFS, then checks that the index was built from that
+   * file system. An index that records no file system, or documents of another version of ePipe,
+   * is rebuilt. An index of another file system, or a RonDB that lost its file system, exits with
+   * what to do, unless reindex is set, which rebuilds.
+   */
+  void matchIndexToDatabase();
 
   Ndb * mTestConnection;
   boost::thread mConnectionChecker;
   void connectionCheck();
+  // Whether the directory of a dataset exists. With withFiles, also indexes the files already in it, unless it has metadata
+  // off, and returns once OpenSearch has them.
+  bool indexDataset(Int64 datasetInodeId, bool withFiles);
 };
 
 #endif /* NOTIFIER_H */

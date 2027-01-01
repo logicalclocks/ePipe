@@ -21,6 +21,8 @@
 #define EPIPE_HTTPCLIENT_H
 
 #include "common.h"
+#include "Utils.h"
+#include "Lease.h"
 #include <boost/beast/core.hpp>
 #include <boost/beast/http.hpp>
 #include <boost/beast/version.hpp>
@@ -28,6 +30,7 @@
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/beast/ssl.hpp>
 #include <boost/asio/ssl/error.hpp>
+#include <boost/asio/ssl/host_name_verification.hpp>
 #include <boost/asio/ssl/stream.hpp>
 #include <boost/archive/iterators/binary_from_base64.hpp>
 #include <boost/archive/iterators/base64_from_binary.hpp>
@@ -48,6 +51,12 @@ struct HttpResponse{
   std::string mResponse;
 };
 
+// A host name is resolved on every connection: Consul names point at pod IPs, which change.
+struct HttpAddress{
+  std::string mHost;
+  std::string mPort;
+};
+
 struct HttpClientConfig{
   std::string mAddresses;
   bool mSSLEnabled;
@@ -65,8 +74,8 @@ struct HttpClientConfig{
     return authorization;
   }
 
-  std::vector<tcp::endpoint> getElasticEndpoints() const {
-    std::vector<tcp::endpoint> _endpoints;
+  std::vector<HttpAddress> getElasticEndpoints() const {
+    std::vector<HttpAddress> _endpoints;
     std::vector<std::string> _addresVsc;
     boost::split(_addresVsc, mAddresses, boost::is_any_of(","));
     auto now = std::chrono::high_resolution_clock::now();
@@ -86,19 +95,12 @@ struct HttpClientConfig{
   }
 
 private:
-  tcp::endpoint getEndpointIfValid(const std::string addr) const{
-    tcp::endpoint _endpoint;
-    try {
-      auto const i = addr.find(":");
-      auto const ip = addr.substr(0, i);
-      auto const port = static_cast<unsigned short>(std::atoi(
-          addr.substr(i + 1, addr.length()).c_str()));
-      _endpoint = {net::ip::make_address(ip), port};
-    } catch(const boost::system::system_error & ex){
-      LOG_FATAL("error in http address format [" << addr << "]"
-                                                 << " only ips allowed : " <<  ex.code() << " " << ex.what());
+  HttpAddress getEndpointIfValid(const std::string addr) const{
+    auto const i = addr.rfind(":");
+    if (i == std::string::npos || i == 0 || std::atoi(addr.substr(i + 1).c_str()) <= 0) {
+      LOG_FATAL("error in http address format [" << addr << "], expected host:port");
     }
-    return _endpoint;
+    return {addr.substr(0, i), addr.substr(i + 1)};
   }
 
   std::string encode64(const std::string &val) {
@@ -136,16 +138,21 @@ public:
   HttpResponse delete_(std::string target){
     return request(http::verb::delete_, target);
   }
+
+  HttpResponse send(http::verb verb, std::string target, std::string data){
+    return request(verb, target, data);
+  }
 private:
-  std::vector<tcp::endpoint> mEndpoints;
+  std::vector<HttpAddress> mEndpoints;
   HttpClientConfig mConfig;
   unsigned long mRoundRobinIndex;
+  boost::optional<std::chrono::steady_clock::time_point> mUnauthorizedSince;
 
-  tcp::endpoint& getEndpoint(){
+  HttpAddress& getEndpoint(){
     return mEndpoints[mRoundRobinIndex];
   }
 
-  tcp::endpoint& getAnotherEndpoint(){
+  HttpAddress& getAnotherEndpoint(){
     if(mRoundRobinIndex == (mEndpoints.size() - 1)){
       mRoundRobinIndex = 0;
     } else{
@@ -161,7 +168,7 @@ private:
 
   HttpResponse request(http::verb verb, std::string
   target, std::string data){
-    tcp::endpoint endpoint = getEndpoint();
+    HttpAddress endpoint = getEndpoint();
     unsigned long count = 1;
     HttpResponse response;
     do{
@@ -173,146 +180,125 @@ private:
         }
       }
     }while(!response.mSuccess);
+    if (response.mCode == 404 || response.mCode == 429 || response.mCode >= 500) {
+      // The caller's next attempt goes to another server. A 404 may come from something else at this address.
+      getAnotherEndpoint();
+    }
+    checkAuthorized(response);
     return response;
   }
 
-  HttpResponse request(tcp::endpoint& endpoint, http::verb verb, std::string
-  target, std::string data){
-    LOG_INFO(verb << " "<< endpoint.address().to_string() << target);
-    if(mConfig.mSSLEnabled){
-      return request_with_ssl(endpoint, verb, target, data);
-    }else{
-      return request_no_ssl(endpoint, verb, target, data);
+  // OpenSearch answers 401 to everyone until it has loaded its accounts, so ePipe waits. After that the password has
+  // changed, and ePipe reads the new one when it starts again.
+  void checkAuthorized(const HttpResponse& response){
+    const auto now = std::chrono::steady_clock::now();
+    if (!response.mSuccess || response.mCode >= 500) {
+      return; // says nothing about the password
+    }
+    if (response.mCode != 401) {
+      mUnauthorizedSince = boost::none;
+    } else if (!mUnauthorizedSince) {
+      mUnauthorizedSince = now;
+    } else if (now - *mUnauthorizedSince > UNAUTHORIZED_LIMIT) {
+      LOG_FATAL("OpenSearch has refused the password of user " << mConfig.mUserName << " for "
+                << UNAUTHORIZED_LIMIT.count() << " seconds; ePipe exits to start with the current one");
     }
   }
 
-  HttpResponse request_no_ssl(tcp::endpoint& endpoint, http::verb verb,
-      std::string target, std::string data){
+  // OpenSearch answers a bulk request within its own one minute timeout, or not at all.
+  static constexpr std::chrono::seconds CONNECT_LIMIT{30};
+  static constexpr std::chrono::seconds EXCHANGE_LIMIT{120};
+  static constexpr std::chrono::seconds SHUTDOWN_LIMIT{5};
+  static constexpr std::chrono::seconds UNAUTHORIZED_LIMIT{600};
 
-    std::string responseBody;
-    bool succeed = true;
-    unsigned int code = 0;
-
-    try
-    {
+  HttpResponse request(HttpAddress& endpoint, http::verb verb, const std::string& target, const std::string& data){
+    LOG_INFO(verb << " "<< endpoint.mHost << target);
+    HttpResponse response{false, 0, ""};
+    try {
       net::io_context ioc;
-      beast::tcp_stream stream(ioc);
-
-      stream.connect(endpoint);
-
-      http::request<http::string_body> req{verb, target, 11};
-      req.set(http::field::host, endpoint.address().to_string());
-      req.set(http::field::user_agent, BOOST_BEAST_VERSION_STRING);
-      req.set(http::field::content_type, "application/json");
-
-      if(mConfig.isValidUserAndPass()) {
-        req.set(http::field::authorization, mConfig.getAuthorization());
+      tcp::resolver resolver(ioc);
+      auto const addresses = resolver.resolve(endpoint.mHost, endpoint.mPort);
+      if (mConfig.mSSLEnabled) {
+        ssl::context ctx(ssl::context::tlsv12_client);
+        load_ca_certificates(ctx);
+        ctx.set_verify_mode(ssl::verify_peer);
+        beast::ssl_stream<beast::tcp_stream> stream(ioc, ctx);
+        stream.set_verify_callback(ssl::host_name_verification(endpoint.mHost));
+        // Set SNI Hostname (many hosts need this to handshake successfully)
+        if (!SSL_set_tlsext_host_name(stream.native_handle(), endpoint.mHost.c_str())) {
+          beast::error_code ec{static_cast<int>(::ERR_get_error()), net::error::get_ssl_category()};
+          throw beast::system_error{ec};
+        }
+        connect(ioc, stream, addresses);
+        within(ioc, stream, CONNECT_LIMIT, [&](auto done) { stream.async_handshake(ssl::stream_base::client, done); });
+        response = exchange(ioc, stream, endpoint, verb, target, data);
+        // The answer is complete: a peer that closes without a TLS goodbye takes nothing away from it.
+        try {
+          within(ioc, stream, SHUTDOWN_LIMIT, [&](auto done) { stream.async_shutdown(done); });
+        } catch (const std::exception& e) {
+          LOG_DEBUG("Closing the connection to " << endpoint.mHost << ": " << e.what());
+        }
+      } else {
+        beast::tcp_stream stream(ioc);
+        connect(ioc, stream, addresses);
+        response = exchange(ioc, stream, endpoint, verb, target, data);
+        beast::error_code ec;
+        stream.socket().shutdown(tcp::socket::shutdown_both, ec);
       }
-
-      if(data.length() != 0){
-        req.body() = data;
-        req.set(http::field::content_length, data.length());
-        req.prepare_payload();
-      }
-
-      http::write(stream, req);
-
-      beast::flat_buffer buffer;
-
-      http::response<http::dynamic_body> response;
-
-      http::read(stream, buffer, response);
-
-      responseBody = beast::buffers_to_string(response.body().data());
-      code = response.result_int();
-
-      beast::error_code ec;
-      stream.socket().shutdown(tcp::socket::shutdown_both, ec);
-
-      if(ec && ec != beast::errc::not_connected){
-        LOG_ERROR("Error in http connection with error code "<< ec);
-        succeed = false;
-      }
-    }catch(std::exception const& e)
-    {
+    } catch (const std::exception& e) {
       LOG_ERROR("Error in http connection : " << e.what());
-      succeed = false;
     }
-
-    return {succeed, code, responseBody};
+    return response;
   }
 
-  HttpResponse request_with_ssl(tcp::endpoint& endpoint, http::verb verb, std::string
-  target, std::string data){
-
-    std::string responseBody;
-    bool succeed = true;
-    unsigned int code = 0;
-
-    try
-    {
-      net::io_context ioc;
-
-      // The SSL context is required, and holds certificates
-      ssl::context ctx(ssl::context::tlsv12_client);
-      load_ca_certificates(ctx);
-      ctx.set_verify_mode(ssl::verify_peer);
-
-      beast::ssl_stream<beast::tcp_stream> stream(ioc, ctx);
-
-      // Set SNI Hostname (many hosts need this to handshake successfully)
-      if(! SSL_set_tlsext_host_name(stream.native_handle(), endpoint.address
-      ().to_string().c_str()))
-      {
-        beast::error_code ec{-1, net::error::get_ssl_category()};
-        throw beast::system_error{ec};
-      }
-
-      beast::get_lowest_layer(stream).connect(endpoint);
-      stream.handshake(ssl::stream_base::client);
-
-      http::request<http::string_body> req{verb, target, 11};
-      req.set(http::field::host, endpoint.address().to_string());
-      req.set(http::field::user_agent, BOOST_BEAST_VERSION_STRING);
-      req.set(http::field::content_type, "application/json");
-
-      if(mConfig.isValidUserAndPass()) {
-        req.set(http::field::authorization, mConfig.getAuthorization());
-      }
-
-      if(data.length() != 0){
-        req.body() = data;
-        req.set(http::field::content_length, data.length());
-        req.prepare_payload();
-      }
-
-      http::write(stream, req);
-
-      beast::flat_buffer buffer;
-
-      http::response<http::dynamic_body> response;
-
-      http::read(stream, buffer, response);
-
-      responseBody = beast::buffers_to_string(response.body().data());
-      code = response.result_int();
-
-      beast::error_code ec;
-      stream.shutdown(ec);
-
-      if(ec && ec != beast::errc::not_connected){
-        LOG_ERROR("Error in http connection with error code "<< ec);
-        succeed = false;
-      }
-    }catch(std::exception const& e)
-    {
-      LOG_ERROR("Error in http connection : " << e.what());
-      succeed = false;
+  // Runs one asynchronous operation to its end. Only asynchronous operations observe a stream's deadline; a
+  // blocking one waits forever for a peer that vanished.
+  template<class Stream, class Start>
+  static void within(net::io_context& ioc, Stream& stream, std::chrono::seconds limit, Start start){
+    beast::error_code result;
+    beast::get_lowest_layer(stream).expires_after(limit);
+    start([&result](beast::error_code ec, auto&&...) { result = ec; });
+    ioc.restart();
+    ioc.run();
+    if (result) {
+      throw beast::system_error{result};
     }
-
-    return {succeed, code, responseBody};
   }
 
+  template<class Stream>
+  static void connect(net::io_context& ioc, Stream& stream, const tcp::resolver::results_type& addresses){
+    within(ioc, stream, CONNECT_LIMIT, [&](auto done) { beast::get_lowest_layer(stream).async_connect(addresses, done); });
+  }
+
+  template<class Stream>
+  HttpResponse exchange(net::io_context& ioc, Stream& stream, const HttpAddress& endpoint, http::verb verb,
+      const std::string& target, const std::string& data){
+    http::request<http::string_body> req{verb, target, 11};
+    req.set(http::field::host, endpoint.mHost);
+    req.set(http::field::user_agent, BOOST_BEAST_VERSION_STRING);
+    req.set(http::field::content_type, "application/json");
+    if (mConfig.isValidUserAndPass()) {
+      req.set(http::field::authorization, mConfig.getAuthorization());
+    }
+    if (!data.empty()) {
+      req.body() = data;
+      req.prepare_payload();
+    }
+    // Connecting may have taken a minute, in which another instance can have taken over.
+    Lease::Sending sending;
+    if (!sending) {
+      throw std::runtime_error("not sent, as the lease of this instance is not confirmed");
+    }
+    within(ioc, stream, EXCHANGE_LIMIT, [&](auto done) { http::async_write(stream, req, done); });
+
+    // A bulk response lists every item of its request, so a large request outgrows Beast's
+    // default 8 MB response body limit.
+    http::response_parser<http::string_body> parser;
+    parser.body_limit(boost::none);
+    beast::flat_buffer buffer;
+    within(ioc, stream, EXCHANGE_LIMIT, [&](auto done) { http::async_read(stream, buffer, parser, done); });
+    return {true, parser.get().result_int(), std::move(parser.get().body())};
+  }
 
   void load_ca_certificates(ssl::context& ctx){
     std::ifstream ifs(mConfig.mCAPath.c_str());

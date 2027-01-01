@@ -25,7 +25,7 @@
 
 struct GroupRow {
 
-  GroupRow() {
+  GroupRow() : mId(DONT_EXIST_INT()) {
 
   }
 
@@ -93,16 +93,10 @@ public:
     }
     LOG_DEBUG("get group from the database " << id);
     GroupRow row = doRead(connection, id);
-    GroupsCache::getInstance().put(row.mId, row);
-    return row;
-  }
-
-  std::string getFromCache(int id) {
-    boost::optional<GroupRow> group_ptr = GroupsCache::getInstance().get(id);
-    if (group_ptr) {
-      return group_ptr.get().mName;
+    if (row.mId == id) {
+      GroupsCache::getInstance().put(id, row);
     }
-    return DONT_EXIST_STR();
+    return row;
   }
 
 };

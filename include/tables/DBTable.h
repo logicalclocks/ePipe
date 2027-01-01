@@ -21,11 +21,14 @@
 #define DBTABLE_H
 
 #include <boost/any.hpp>
+#include <exception>
+#include <limits>
+#include <memory>
 #include "boost/optional.hpp"
 #include "DBTableBase.h"
+#include "Lease.h"
 
 typedef NdbRecAttr** Row;
-typedef std::vector<Row> Rows;
 typedef boost::unordered_map<int, Row> UIRowMap;
 typedef boost::any Any;
 typedef boost::unordered_map<int, Any> AnyMap;
@@ -35,7 +38,6 @@ template<typename TableRow>
 class DBTable : public DBTableBase {
 public:
   DBTable(const std::string table);
-  DBTable(const std::string table, DBTableBase* companionTableBase);
 
   void getAll(Ndb* connection);
   bool next();
@@ -56,18 +58,40 @@ private:
   NdbOperation* mCurrentOperation;
   NdbRecAttr** mCurrentRow;
 
-  const NdbDictionary::Table* mCompanionTable;
-
   void close();
+  void abortTransaction();
   void applyConditionOnOperation(NdbOperation* operation, AnyMap& any);
-  void applyConditionOnOperationOnCompanion(NdbOperation* operation, AnyMap& any);
   
 protected:
-  DBTableBase* mCompanionTableBase;
+  // Closes the transaction of a method that an exception leaves, so a retry starts clean. A
+  // method that keeps its transaction open on return, as getAll does for next, keeps it.
+  class TransactionGuard {
+  public:
+    explicit TransactionGuard(DBTable* table) : mTable(table), mExceptions(std::uncaught_exceptions()) {
+    }
+    ~TransactionGuard() {
+      if (std::uncaught_exceptions() > mExceptions) {
+        mTable->abortTransaction();
+      }
+    }
+  private:
+    DBTable* mTable;
+    int mExceptions;
+  };
+
+  // A scan's nextResult: true for a row, false at the end, NdbRetryableError or exit on an error.
+  bool nextScanRow(NdbScanOperation* operation, bool fetch);
+
+  // Reads the rows of an ordered index in its order, from the key `from` on (inclusive; the
+  // smallest Int64 reads them all), and hands each row with the GCI of its last write to visit
+  // until visit returns false.
+  template<typename Visit>
+  void scanIndexFrom(Ndb* connection, const std::string& index, Int64 from, Visit visit);
 
   NdbRecAttr** getColumnValues(NdbOperation* op);
   void start(Ndb* connection);
   void start(Ndb* connection, boost::optional<Int64> partitionId);
+  // Commits what was defined since start, when this process holds the lease of its service, and exits otherwise.
   void end();
 
   TableRow doRead(Ndb* connection, Any any);
@@ -78,13 +102,12 @@ protected:
   
   std::vector<TableRow> doRead(Ndb* connection, std::string index, AnyMap& anys);
   std::vector<TableRow> doRead(Ndb* connection, std::string index, AnyMap& anys, boost::optional<Int64> partitionId);
-  bool rowsExists(Ndb* connection, std::string index, AnyMap& anys);
+  std::vector<TableRow> doReadByUniqueIndex(Ndb* connection, std::string index, AnyMap& anys);
+  // The rows that exist.
+  std::vector<TableRow> doReadByUniqueIndex(Ndb* connection, std::string index, AnyVec& keys);
 
   void doDelete(Any any);
   void doDelete(AnyMap& any);
-  void doDeleteOnCompanion(AnyMap& any);
-  int deleteByIndex(Ndb* connection, std::string index, AnyMap& anys);
-  int deleteByIndex(Ndb* connection, std::string index, AnyMap& anys, boost::optional<Int64> partitionId);
 
   void getAll(Ndb* connection, std::string index);
   void setReadEpoch(bool readEpoch);
@@ -100,13 +123,9 @@ protected:
 
 template<typename TableRow>
 DBTable<TableRow>::DBTable(const std::string table)
-: DBTableBase(table), mReadEpoch(false), mCompanionTableBase(nullptr) {
+: DBTableBase(table), mReadEpoch(false), mDatabase(NULL), mTable(NULL), mIndex(NULL),
+  mCurrentTransaction(NULL), mCurrentOperation(NULL), mCurrentRow(NULL) {
 
-}
-
-template<typename TableRow>
-DBTable<TableRow>::DBTable(const std::string table, DBTableBase* companionTableBase)
-    : DBTableBase(table), mReadEpoch(false), mCompanionTableBase(companionTableBase) {
 }
 
 template<typename TableRow>
@@ -130,6 +149,7 @@ NdbRecAttr** DBTable<TableRow>::getColumnValues(NdbOperation* op) {
 
 template<typename TableRow>
 void DBTable<TableRow>::getAll(Ndb* connection) {
+  TransactionGuard guard(this);
   start(connection);
   LOG_DEBUG(getName() << " -- GetAll");
   NdbScanOperation* operation = getNdbScanOperation(mCurrentTransaction, mTable);
@@ -143,6 +163,7 @@ void DBTable<TableRow>::getAll(Ndb* connection) {
 
 template<typename TableRow>
 void DBTable<TableRow>::getAll(Ndb* connection, std::string index) {
+  TransactionGuard guard(this);
   start(connection);
   LOG_DEBUG(getName() << " -- GetAll with index : " << index);
   mIndex = getIndex(mDatabase, index);
@@ -154,17 +175,57 @@ void DBTable<TableRow>::getAll(Ndb* connection, std::string index) {
 }
 
 template<typename TableRow>
+template<typename Visit>
+void DBTable<TableRow>::scanIndexFrom(Ndb* connection, const std::string& index, Int64 from, Visit visit) {
+  TransactionGuard guard(this);
+  start(connection);
+  mIndex = getIndex(mDatabase, index);
+  NdbIndexScanOperation* operation = getNdbIndexScanOperation(mCurrentTransaction, mIndex);
+  if (operation->readTuples(NdbOperation::LM_CommittedRead, NdbScanOperation::SF_OrderBy) != 0) {
+    ndbFail(operation->getNdbError());
+  }
+  mCurrentOperation = operation;
+  if (from != std::numeric_limits<Int64>::min()) {
+    const NdbDictionary::Column* key = mIndex->getColumn(0);
+    Int32 from32 = static_cast<Int32>(std::max<Int64>(from, std::numeric_limits<Int32>::min()));
+    const void* bound = nullptr;
+    if (key->getType() == NdbDictionary::Column::Bigint) {
+      bound = &from;
+    } else if (key->getType() == NdbDictionary::Column::Int) {
+      bound = &from32;
+    } else {
+      LOG_FATAL(getName() << ": index " << index << " starts with a column that is neither int nor bigint");
+    }
+    if (operation->setBound(key->getName(), NdbIndexScanOperation::BoundLE, bound) != 0) {
+      ndbFail(operation->getNdbError());
+    }
+  }
+  bool readEpoch = mReadEpoch;
+  mReadEpoch = true;
+  mCurrentRow = getColumnValues(mCurrentOperation);
+  mReadEpoch = readEpoch;
+  executeTransaction(mCurrentTransaction, NdbTransaction::NoCommit);
+  while (nextScanRow(operation, true)) {
+    // ROW_GCI64 holds the GCI in its high word; without extra GCI bits on the table, the low word
+    // is all ones rather than the epoch within the GCI.
+    Uint64 gci = mCurrentRow[getNoColumns()]->u_64_value() >> 32;
+    if (!visit(getRow(mCurrentRow), gci)) {
+      break;
+    }
+  }
+  close();
+}
+
+template<typename TableRow>
 void DBTable<TableRow>::start(Ndb* connection) {
   start(connection, boost::none);
 }
 
 template<typename TableRow>
 void DBTable<TableRow>::start(Ndb* connection, boost::optional<Int64> partitionId) {
+  abortTransaction();
   mDatabase = getDatabase(connection);
   mTable = getTable(mDatabase);
-  if(mCompanionTableBase != nullptr){
-    mCompanionTable = getTable(mDatabase, mCompanionTableBase->getName());
-  }
   if(partitionId){
     Int64 partId = partitionId.get();
     Ndb::Key_part_ptr distkey[2];
@@ -184,7 +245,11 @@ void DBTable<TableRow>::start(Ndb* connection, boost::optional<Int64> partitionI
 
 template<typename TableRow>
 void DBTable<TableRow>::end() {
+  TransactionGuard guard(this);
   try{
+    if (Lease::get() != nullptr) {
+      Lease::get()->check(mCurrentTransaction);
+    }
     executeTransaction(mCurrentTransaction, NdbTransaction::Commit);
     close();
   }catch(NdbTupleDidNotExist& e){
@@ -195,18 +260,38 @@ void DBTable<TableRow>::end() {
 
 template<typename TableRow>
 void DBTable<TableRow>::close() {
-  mCurrentTransaction->close();
+  abortTransaction();
+  LOG_DEBUG(getName() << " -- Close Transaction");
+}
+
+template<typename TableRow>
+void DBTable<TableRow>::abortTransaction() {
+  if (mCurrentTransaction != NULL) {
+    mCurrentTransaction->close();
+  }
   mCurrentOperation = NULL;
   mCurrentTransaction = NULL;
-  LOG_DEBUG(getName() << " -- Close Transaction");
+  // getColumnValues allocates the array; the NdbRecAttrs it points to belong to the closed transaction.
+  delete[] mCurrentRow;
+  mCurrentRow = NULL;
+}
+
+template<typename TableRow>
+bool DBTable<TableRow>::nextScanRow(NdbScanOperation* operation, bool fetch) {
+  int result = operation->nextResult(fetch);
+  if (result == -1) {
+    ndbFail(operation->getNdbError());
+  }
+  return result == 0;
 }
 
 template<typename TableRow>
 bool DBTable<TableRow>::next() {
   if (mCurrentOperation != NULL) {
     if (mCurrentOperation->getType() != NdbOperation::PrimaryKeyAccess) {
+      TransactionGuard guard(this);
       NdbScanOperation* operation = dynamic_cast<NdbScanOperation*> (mCurrentOperation);
-      bool hasNext = operation->nextResult(true) == 0;
+      bool hasNext = nextScanRow(operation, true);
       if (!hasNext) {
         operation->close();
         close();
@@ -244,6 +329,7 @@ TableRow DBTable<TableRow>::doRead(Ndb* connection, Any any){
 
 template<typename TableRow>
 TableRow DBTable<TableRow>::doRead(Ndb* connection, AnyMap& any) {
+  TransactionGuard guard(this);
   start(connection);
   LOG_DEBUG(getName() << " -- doRead ");
   mCurrentOperation = getNdbOperation(mCurrentTransaction, mTable);
@@ -251,7 +337,9 @@ TableRow DBTable<TableRow>::doRead(Ndb* connection, AnyMap& any) {
   applyConditionOnOperation(mCurrentOperation, any);
   mCurrentRow = getColumnValues(mCurrentOperation);
   executeTransaction(mCurrentTransaction, NdbTransaction::Commit);
-  TableRow row = getRow(mCurrentRow);
+  // A missing row leaves the transaction committed and the operation with error 626, whose
+  // values are undefined: a default row stands in for it.
+  TableRow row = found(mCurrentOperation) ? getRow(mCurrentRow) : TableRow();
   close();
   return row;
 }
@@ -263,6 +351,7 @@ std::vector<TableRow> DBTable<TableRow>::doRead(Ndb* connection, std::string ind
 
 template<typename TableRow>
 std::vector<TableRow> DBTable<TableRow>::doRead(Ndb* connection, std::string index, AnyMap& any, boost::optional<Int64> partitionId){
+  TransactionGuard guard(this);
   start(connection, partitionId);
   LOG_DEBUG(getName() << " -- doRead with index : " << index);
   mIndex = getIndex(mDatabase, index);
@@ -273,7 +362,7 @@ std::vector<TableRow> DBTable<TableRow>::doRead(Ndb* connection, std::string ind
   mCurrentRow = getColumnValues(mCurrentOperation);
   executeTransaction(mCurrentTransaction, NdbTransaction::Commit);
   std::vector<TableRow> results;
-  while (operation->nextResult(true) == 0){
+  while (nextScanRow(operation, true)){
     TableRow row = getRow(mCurrentRow);
     results.push_back(row);
   }
@@ -282,53 +371,52 @@ std::vector<TableRow> DBTable<TableRow>::doRead(Ndb* connection, std::string ind
 }
 
 template<typename TableRow>
-int DBTable<TableRow>::deleteByIndex(Ndb* connection, std::string index, AnyMap& any) {
-  return deleteByIndex(connection, index, any, boost::none);
-}
-
-template<typename TableRow>
-int DBTable<TableRow>::deleteByIndex(Ndb* connection, std::string index, AnyMap& any, boost::optional<Int64> partitionId) {
-  start(connection, partitionId);
-  LOG_INFO(getName() << " -- deleteByIndex with index : " << index);
-  mIndex = getIndex(mDatabase, index);
-  NdbIndexScanOperation* operation = getNdbIndexScanOperation(mCurrentTransaction, mIndex);
-  operation->readTuples(NdbOperation::LM_Exclusive);
-  mCurrentOperation = operation;
-  applyConditionOnOperation(operation, any);
-  executeTransaction(mCurrentTransaction, NdbTransaction::NoCommit);
-
-  int count = 0;
-  int check;
-  while((check = operation->nextResult(true)) == 0) // Outer loop for each batch of rows
-  {
-    do
-    {
-      operation->deleteCurrentTuple(); // Inner loop for each row within batch
-      count++;
-    } while((check = operation->nextResult(false)) == 0); 
-    mCurrentTransaction->execute(NoCommit); // When no more rows in batch, exeute all defined deletes       
-  }
-
-  executeTransaction(mCurrentTransaction, NdbTransaction::Commit);
-  close();
-  return count;
-}
-
-template<typename TableRow>
-bool DBTable<TableRow>::rowsExists(Ndb* connection, std::string index,
-    AnyMap& any){
+std::vector<TableRow> DBTable<TableRow>::doReadByUniqueIndex(Ndb* connection, std::string index, AnyMap& any){
+  TransactionGuard guard(this);
   start(connection);
-  LOG_DEBUG(getName() << " -- hasResults with index : " << index);
+  LOG_DEBUG(getName() << " -- doRead with unique index : " << index);
   mIndex = getIndex(mDatabase, index);
-  NdbIndexScanOperation* operation = getNdbIndexScanOperation(mCurrentTransaction, mIndex);
-  operation->readTuples(NdbOperation::LM_CommittedRead);
+  NdbIndexOperation* operation = getNdbIndexOperation(mCurrentTransaction, mIndex);
+  operation->readTuple(NdbOperation::LM_CommittedRead);
   mCurrentOperation = operation;
   applyConditionOnOperation(operation, any);
   mCurrentRow = getColumnValues(mCurrentOperation);
-  executeTransaction(mCurrentTransaction, NdbTransaction::Commit);
-  bool hasMoreRows = operation->nextResult(true) == 0;
+  std::vector<TableRow> results;
+  if (mCurrentTransaction->execute(NdbTransaction::Commit) == 0) {
+    if (found(operation)) {
+      results.push_back(getRow(mCurrentRow));
+    }
+  } else if (mCurrentTransaction->getNdbError().code != 626) {
+    ndbFail(mCurrentTransaction->getNdbError());
+  }
   close();
-  return hasMoreRows;
+  return results;
+}
+
+template<typename TableRow>
+std::vector<TableRow> DBTable<TableRow>::doReadByUniqueIndex(Ndb* connection, std::string index, AnyVec& keys) {
+  TransactionGuard guard(this);
+  start(connection);
+  mIndex = getIndex(mDatabase, index);
+  std::vector<std::pair<NdbOperation*, std::unique_ptr<NdbRecAttr*[]>>> rows;
+  for (AnyMap& key : keys) {
+    NdbIndexOperation* operation = getNdbIndexOperation(mCurrentTransaction, mIndex);
+    operation->readTuple(NdbOperation::LM_CommittedRead);
+    applyConditionOnOperation(operation, key);
+    rows.emplace_back(operation, std::unique_ptr<NdbRecAttr*[]>(getColumnValues(operation)));
+  }
+  if (mCurrentTransaction->execute(NdbTransaction::Commit, NdbOperation::AO_IgnoreError) != 0
+      && mCurrentTransaction->getNdbError().code != 626) {
+    ndbFail(mCurrentTransaction->getNdbError());
+  }
+  std::vector<TableRow> results;
+  for (auto& read : rows) {
+    if (found(read.first)) {
+      results.push_back(getRow(read.second.get()));
+    }
+  }
+  close();
+  return results;
 }
 
 template<typename TableRow>
@@ -340,18 +428,11 @@ void DBTable<TableRow>::doDelete(Any any) {
 
 template<typename TableRow>
 void DBTable<TableRow>::doDelete(AnyMap& any) {
+  TransactionGuard guard(this);
   LOG_DEBUG(getName() << " -- doDelete ");
   mCurrentOperation = getNdbOperation(mCurrentTransaction, mTable);
   mCurrentOperation->deleteTuple();
   applyConditionOnOperation(mCurrentOperation, any);
-}
-
-template<typename TableRow>
-void DBTable<TableRow>::doDeleteOnCompanion(AnyMap& any) {
-  LOG_DEBUG(getName() << " -- doDelete companion");
-  mCurrentOperation = getNdbOperation(mCurrentTransaction, mCompanionTable);
-  mCurrentOperation->deleteTuple();
-  applyConditionOnOperationOnCompanion(mCurrentOperation, any);
 }
 
 
@@ -385,21 +466,22 @@ boost::unordered_map<Int64, TableRow> DBTable<TableRow>::doRead(Ndb* connection,
 
 template<typename TableRow>
 std::vector<TableRow> DBTable<TableRow>::doRead(Ndb* connection, AnyVec& pks){
+  TransactionGuard guard(this);
   start(connection);
   LOG_DEBUG(getName() << " -- doRead : " << pks.size() << " rows");
-  Rows rows;
+  std::vector<std::pair<NdbOperation*, std::unique_ptr<NdbRecAttr*[]>>> rows;
   for(AnyVec::iterator it=pks.begin(); it != pks.end(); ++it){
     AnyMap pk = *it;
     NdbOperation* op = getNdbOperation(mCurrentTransaction, mTable);
     op->readTuple(NdbOperation::LM_CommittedRead);
     applyConditionOnOperation(op, pk);
-    rows.push_back(getColumnValues(op));
+    rows.emplace_back(op, std::unique_ptr<NdbRecAttr*[]>(getColumnValues(op)));
   }
   executeTransaction(mCurrentTransaction, NdbTransaction::Commit);
   
   std::vector<TableRow> results;
-  for(Rows::iterator it=rows.begin(); it != rows.end(); ++it){
-    results.push_back(getRow(*it));
+  for (auto& read : rows) {
+    results.push_back(found(read.first) ? getRow(read.second.get()) : TableRow());
   }
   close();
   return results;
@@ -452,49 +534,13 @@ void DBTable<TableRow>::applyConditionOnOperation(NdbOperation* operation, AnyMa
     } else if (a.type() == typeid (std::string)) {
       std::string pk = boost::any_cast<std::string>(a);
       log << colName << " = " << pk << std::endl;
-      operation->equal(colName.c_str(), get_ndb_varchar(pk,
+      operation->equal(colName.c_str(), get_ndb_varchar(utf8_to_latin1(pk),
               mTable->getColumn(colName.c_str())->getArrayType()).c_str());
     }else{
       LOG_ERROR(getName() << " -- apply where unknown type" << a.type().name());
     }
   }
   LOG_DEBUG(getName() << " -- apply conditions on operation " << std::endl << log.str());
-}
-
-template<typename TableRow>
-void DBTable<TableRow>::applyConditionOnOperationOnCompanion(NdbOperation* operation, AnyMap& any) {
-  std::stringstream log;
-  LOG_DEBUG(getName() << " : " << mCompanionTableBase->getName() << " -- apply condition");
-  for (AnyMap::iterator it = any.begin(); it != any.end(); ++it) {
-    int i = it->first;
-    Any a = it->second;
-    std::string colName = mCompanionTableBase->getColumn(i);
-    if (a.type() == typeid (int)) {
-      int pk = boost::any_cast<int>(a);
-      log << colName << " = " << pk << std::endl;
-      operation->equal(colName.c_str(), pk);
-    } else if(a.type() == typeid(Int64)){
-      Int64 pk = boost::any_cast<Int64>(a);
-      log << colName << " = " << pk << std::endl;
-      operation->equal(colName.c_str(), pk);
-    } else if(a.type() == typeid(Int8)){
-      Int8 pk = boost::any_cast<Int8>(a);
-      log << colName << " = " << (int) pk << std::endl;
-      operation->equal(colName.c_str(), pk);
-    } else if(a.type() == typeid(Int16)){
-      Int16 pk = boost::any_cast<Int16>(a);
-      log << colName << " = " << pk << std::endl;
-      operation->equal(colName.c_str(), pk);
-    } else if (a.type() == typeid (std::string)) {
-      std::string pk = boost::any_cast<std::string>(a);
-      log << colName << " = " << pk << std::endl;
-      operation->equal(colName.c_str(), get_ndb_varchar(pk,
-          mCompanionTable->getColumn(colName.c_str())->getArrayType()).c_str());
-    }else{
-      LOG_ERROR(getName() << " : " << mCompanionTableBase->getName() << " -- apply where unknown type" << a.type().name());
-    }
-  }
-  LOG_DEBUG(getName()  << " : " << mCompanionTableBase->getName() << " -- apply conditions on operation " << std::endl << log.str());
 }
 
 template<typename TableRow>

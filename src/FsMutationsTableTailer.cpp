@@ -19,12 +19,13 @@
 
 #include "FsMutationsTableTailer.h"
 #include "Utils.h"
+#include "tables/INodeTable.h"
 
 //const static ptime EPOCH_TIME(boost::gregorian::date(1970,1,1)); 
 
-FsMutationsTableTailer::FsMutationsTableTailer(Ndb* ndb, Ndb* ndbRecovery,
-    const int poll_maxTimeToWait, const Barrier barrier) : RCTableTailer(ndb,
-        ndbRecovery, new FsMutationsLogTable(), poll_maxTimeToWait, barrier) {
+FsMutationsTableTailer::FsMutationsTableTailer(Ndb* ndb, const int poll_maxTimeToWait,
+    const Barrier barrier, CatchUpConf catchUp) : RCTableTailer(ndb, new FsMutationsLogTable(),
+        poll_maxTimeToWait, barrier, catchUp) {
   mQueue = new CFSq();
   mCurrentPriorityQueue = new FSpq();
   //    mTimeTakenForEventsToArrive = 0;
@@ -33,6 +34,9 @@ FsMutationsTableTailer::FsMutationsTableTailer(Ndb* ndb, Ndb* ndbRecovery,
 }
 
 void FsMutationsTableTailer::handleEvent(NdbDictionary::Event::TableEvent eventType, FsMutationRow pre, FsMutationRow row) {
+  if (row.isINodeOperation() && row.mOperation != FsUpdate) {
+    CacheSingleton<PlaceCache>::getInstance().placeChanged(row.mInodeId, row.mOperation == FsAdd);
+  }
   mLock.lock();
   mCurrentPriorityQueue->push(row);
   int size = mCurrentPriorityQueue->size();
@@ -65,6 +69,12 @@ void FsMutationsTableTailer::barrierChanged() {
     LOG_TRACE("--------------------------------------NEW BARRIER (" << pq->size() << " events )------------------- ");
     pushToQueue(pq);
   }
+}
+
+void FsMutationsTableTailer::beforeSweep() {
+  // The log gives the rows of a file and those of the directories above it in no order between them, so a file may be
+  // looked up before the row that says its directory moved.
+  CacheSingleton<PlaceCache>::getInstance().forgetAll();
 }
 
 FsMutationRow FsMutationsTableTailer::consume() {

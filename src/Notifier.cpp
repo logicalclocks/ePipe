@@ -18,34 +18,53 @@
  */
 
 #include "Notifier.h"
+#include "Reindexer.h"
+#include "SearchIndex.h"
+#include "tables/HdfsVariablesTable.h"
 
 Notifier::Notifier(const char* connection_string, const char* database_name,
-    const char* meta_database_name, const char* hive_meta_database_name,
-        const TableUnitConf mutations_tu,
-        const TableUnitConf elastic_provenance_tu, const int poll_maxTimeToWait,
+    const char* meta_database_name,
+        const TableUnitConf mutations_tu, const int poll_maxTimeToWait,
         const HttpClientConfig elastic_client_config, const bool hopsworks,
         const std::string elastic_search_index,
-        const std::string elastic_app_provenance_index,
         const int elastic_batch_size, const int elastic_issue_time,
-        const int lru_cap, const int prov_file_lru_cap, const int prov_core_lru_cap, const bool recovery,
-        const bool stats, Barrier barrier, const bool hiveCleaner, const std::string metricsServer)
-: ClusterConnectionBase(connection_string, database_name, meta_database_name, hive_meta_database_name), 
-    mMutationsTU(mutations_tu), mFileProvenanceTU(elastic_provenance_tu), mAppProvenanceTU(elastic_provenance_tu),
+        const int lru_cap,
+        const bool stats, Barrier barrier, const bool reindex, const std::string metricsServer,
+        const int elastic_concurrency, const int max_pending_events, const int eventbuffer_max_mb,
+        const std::string instance)
+: ClusterConnectionBase(connection_string, database_name, meta_database_name), 
+    mMutationsTU(mutations_tu),
     mPollMaxTimeToWait(poll_maxTimeToWait),  mElasticClientConfig(elastic_client_config), mHopsworksEnabled(hopsworks),
     mElasticSearchIndex(elastic_search_index),
-    mElasticAppProvenanceIndex(elastic_app_provenance_index),
     mElasticBatchsize(elastic_batch_size), mElasticIssueTime(elastic_issue_time),
-    mLRUCap(lru_cap), mProvFileLRUCap(prov_file_lru_cap), mProvCoreLRUCap(prov_core_lru_cap),
-    mRecovery(recovery), mStats(stats), mBarrier(barrier), mHiveCleaner(hiveCleaner), mMetricsServer(metricsServer) {
+    mLRUCap(lru_cap),
+    mStats(stats), mBarrier(barrier), mReindex(reindex), mMetricsServer(metricsServer),
+    mElasticConcurrency(std::max(1, elastic_concurrency)), mMaxPendingEvents(std::max(1, max_pending_events)),
+    mEventBufferMaxMB(eventbuffer_max_mb),
+    mLease(new Lease([this]() { return create_ndb_connection(mMetaDatabaseName); }, "search", instance, "", LeaseTimes())) {
   setup();
 }
 
 void Notifier::start() {
   LOG_INFO("ePipe starting...");
+  // Up first: Kubernetes probes it while ePipe stands by, waits for HopsFS or rebuilds the index.
+  if (mStats) {
+    mHttpServerThread = boost::thread(&HttpServer::run, mHttpServer);
+  }
+
+  mLease->acquire();
+
+  if (mMutationsTU.isEnabled() || mHopsworksEnabled) {
+    matchIndexToDatabase();
+  }
+
   ptime t1 = getCurrentTime();
+
+  ElasticSearchBase::sLogsNotFollowed = (mMutationsTU.isEnabled() ? 1 : 0) + (mHopsworksEnabled ? 1 : 0);
 
   if (mMutationsTU.isEnabled()) {
     mFsMutationsDataReaders->start();
+    mSubtreeWalker->start();
     mFsMutationsBatcher->start();
     mFsMutationsTableTailer->start();
   }
@@ -58,38 +77,8 @@ void Notifier::start() {
     mhopsworksOpsLogTailer->start();
   }
 
-  if (mFileProvenanceTU.isEnabled()) {
-    mFileProvenanceElastic->start();
-    mFileProvenanceElasticDataReaders->start();
-    mFileProvenanceBatcher->start();
-    mFileProvenanceTableTailer->start();
-  }
-  if(mAppProvenanceTU.isEnabled()) {
-    mAppProvenanceElastic->start();
-    mAppProvenanceElasticDataReaders->start();
-    mAppProvenanceBatcher->start();
-    mAppProvenanceTableTailer->start();
-  }
-
-  if(mHiveCleaner) {
-    mTblsTailer->start();
-    mSDSTailer->start();
-    mISCHEMATailer->start();
-    mDBSTailer->start();
-    mSERDESTailer->start();
-    mCDSTailer->start();
-    mPARTTailer->start();
-    mIDXSTailer->start();
-    mSkewedLocTailer->start();
-    mSkewedValuesTailer->start();
-  }
-
   ptime t2 = getCurrentTime();
   LOG_INFO("ePipe started in " << getTimeDiffInMilliseconds(t1, t2) << " msec");
-
-  if(mStats) {
-    mHttpServer->run();
-  }
 
   if (mMutationsTU.isEnabled()) {
     mFsMutationsBatcher->waitToFinish();
@@ -104,51 +93,87 @@ void Notifier::start() {
     mhopsworksOpsLogTailer->waitToFinish();
   }
 
-  if (mFileProvenanceTU.isEnabled()) {
-    mFileProvenanceBatcher->waitToFinish();
-    mFileProvenanceTableTailer->waitToFinish();
-    mFileProvenanceElastic->waitToFinish();
-  }
-  if (mAppProvenanceTU.isEnabled()) {
-    mAppProvenanceBatcher->waitToFinish();
-    mAppProvenanceTableTailer->waitToFinish();
-    mAppProvenanceElastic->waitToFinish();
-  }
-
-  if(mHiveCleaner) {
-    mTblsTailer->waitToFinish();
-    mSDSTailer->waitToFinish();
-    mISCHEMATailer->waitToFinish();
-    mDBSTailer->waitToFinish();
-    mSERDESTailer->waitToFinish();
-    mCDSTailer->waitToFinish();
-    mPARTTailer->waitToFinish();
-    mIDXSTailer->waitToFinish();
-    mSkewedLocTailer->waitToFinish();
-    mSkewedValuesTailer->waitToFinish();
-  }
-
   mConnectionChecker.join();
+}
+
+void Notifier::matchIndexToDatabase() {
+  SearchIndex index(mElasticClientConfig, mElasticSearchIndex);
+  boost::optional<std::string> builtFrom = index.getBuiltFrom();
+  const std::string restart = "Either restore RonDB from a backup, after which ePipe carries on, or start ePipe "
+      "with reindex = true (EPIPE_REINDEX=true) to rebuild the index from what RonDB holds.";
+
+  Ndb* hops = create_ndb_connection(mDatabaseName);
+  HdfsVariablesTable variables;
+  boost::optional<std::string> fileSystem;
+  for (int attempt = 1;; attempt++) {
+    withNdbRetry("Reading which HopsFS RonDB holds", [&]() { fileSystem = variables.getBlockPoolId(hops); });
+    if (fileSystem) {
+      break;
+    }
+    if (builtFrom && !mReindex) {
+      LOG_FATAL("RonDB holds no HopsFS file system, while index " << index.getName() << " was built from HopsFS "
+                "block pool " << *builtFrom << ": RonDB was initially restarted and lost its data. " << restart);
+    }
+    if (attempt == 1 || attempt % 12 == 0) {
+      LOG_INFO("Waiting for RonDB to hold a formatted HopsFS");
+    }
+    boost::this_thread::sleep(boost::posix_time::seconds(5));
+  }
+
+  // The index is derived from what RonDB holds, so rebuilding it from the same file system loses nothing.
+  bool sameFileSystem = builtFrom == fileSystem;
+  if (sameFileSystem && index.holdsCurrentDocuments()) {
+    LOG_INFO("Index " << index.getName() << " was built from HopsFS block pool " << *fileSystem
+             << ", which RonDB holds");
+  } else if (builtFrom && !sameFileSystem && !mReindex) {
+    LOG_FATAL("RonDB holds HopsFS block pool " << *fileSystem << ", while index " << index.getName()
+              << " was built from block pool " << *builtFrom << ": RonDB was initially restarted or "
+              "installed anew, and holds another file system. " << restart);
+  } else {
+    LOG_INFO("Rebuilding index " << index.getName() << " from HopsFS block pool " << *fileSystem
+             << (!builtFrom ? std::string(": it records no file system")
+                 : sameFileSystem ? std::string(": its documents are from another version of ePipe")
+                 : " in place of block pool " + *builtFrom));
+    Ndb* hopsworks = create_ndb_connection(mMetaDatabaseName);
+    ElasticSearchBase::sRebuilding = true;
+    while (true) {
+      index.recreate();
+      Reindexer reindexer(hops, hopsworks, mElasticClientConfig, mElasticSearchIndex, mElasticBatchsize,
+                          mElasticIssueTime, mLRUCap, mElasticConcurrency);
+      reindexer.run();
+      if (index.finishRebuild(*fileSystem)) {
+        break;
+      }
+      LOG_WARN("Index " << index.getName() << " was deleted while ePipe rebuilt it; rebuilding it again");
+    }
+    ElasticSearchBase::sRebuilding = false;
+    delete hopsworks;
+  }
+  delete hops;
 }
 
 void Notifier::setup() {
   if (mMutationsTU.isEnabled() || mHopsworksEnabled) {
-    MConn ndb_connections_elastic;
-    ndb_connections_elastic.hopsworksConnection = create_ndb_connection(mMetaDatabaseName);
-    ndb_connections_elastic.hopsConnection = create_ndb_connection(mDatabaseName);
-
+    std::vector<MConn> lanes;
+    for (int i = 0; i < mElasticConcurrency; i++) {
+      MConn lane;
+      lane.hopsworksConnection = create_ndb_connection(mMetaDatabaseName);
+      lane.hopsConnection = create_ndb_connection(mDatabaseName);
+      lanes.push_back(lane);
+    }
     mProjectsElasticSearch = new ProjectsElasticSearch(mElasticClientConfig,
-            mElasticIssueTime, mElasticBatchsize, mStats, ndb_connections_elastic);
+            mElasticIssueTime, mElasticBatchsize, mStats, lanes);
   }
 
 
+  auto logFollowed = [](bool followed) { ElasticSearchBase::sLogsNotFollowed += followed ? -1 : 1; };
+  auto eventsMissed = [](size_t rows) { ElasticSearchBase::sMissedEvents += rows; };
   if (mMutationsTU.isEnabled()) {
-    Ndb* mutations_tailer_connection = create_ndb_connection(mDatabaseName);
-    Ndb* mutations_tailer_recovery_connection = mRecovery ?
-        create_ndb_connection(mDatabaseName) : nullptr;
-
-    mFsMutationsTableTailer = new FsMutationsTableTailer(mutations_tailer_connection,
-        mutations_tailer_recovery_connection, mPollMaxTimeToWait, mBarrier);
+    Admission* admission = new Admission(mMaxPendingEvents);
+    Admission::registerFor(LogType::FSLOG, admission);
+    mFsMutationsTableTailer = new FsMutationsTableTailer(create_event_ndb_connection(mDatabaseName, mEventBufferMaxMB),
+        mPollMaxTimeToWait, mBarrier, CatchUpConf{create_ndb_connection(mDatabaseName), admission,
+        static_cast<size_t>(mMaxPendingEvents / 2), [this]() { return create_event_ndb_connection(mDatabaseName, mEventBufferMaxMB); }, logFollowed, eventsMissed});
 
     MConn* mutations_connections = new MConn[mMutationsTU.mNumReaders];
     for (int i = 0; i < mMutationsTU.mNumReaders; i++) {
@@ -156,119 +181,30 @@ void Notifier::setup() {
       mutations_connections[i].hopsworksConnection = create_ndb_connection(mMetaDatabaseName);
     }
 
+    mSubtreeWalker = new SubtreeWalker(create_ndb_connection(mDatabaseName), mLRUCap,
+        [this](Fmq* rows) { mFsMutationsDataReaders->processBatch(rows); });
     mFsMutationsDataReaders = new FsMutationsDataReaders(mutations_connections, mMutationsTU.mNumReaders,
-            mHopsworksEnabled, mProjectsElasticSearch, mLRUCap, mElasticSearchIndex);
+            mHopsworksEnabled, mProjectsElasticSearch, mLRUCap, mElasticSearchIndex, mSubtreeWalker);
     mFsMutationsBatcher = new FsMutationsBatcher(mFsMutationsTableTailer, mFsMutationsDataReaders,
             mMutationsTU.mWaitTime, mMutationsTU.mBatchSize);
   }
 
   if (mHopsworksEnabled) {
-    Ndb* ops_log_tailer_connection = create_ndb_connection(mMetaDatabaseName);
-    Ndb* ops_log_tailer_recovery_connection = mRecovery ? create_ndb_connection
-        (mMetaDatabaseName) : nullptr;
-    mhopsworksOpsLogTailer = new HopsworksOpsLogTailer(ops_log_tailer_connection,
-        ops_log_tailer_recovery_connection, mPollMaxTimeToWait, mBarrier,
-            mProjectsElasticSearch, mLRUCap, mElasticSearchIndex);
-  }
-
-  if (mFileProvenanceTU.isEnabled()) {
-    //file
-    Ndb* ndb_elastic_file_provenance_conn = create_ndb_connection(mDatabaseName);
-    mFileProvenanceElastic = new FileProvenanceElastic(mElasticClientConfig,
-      mElasticIssueTime, mElasticBatchsize, mStats, ndb_elastic_file_provenance_conn, mProvFileLRUCap, mProvCoreLRUCap);
-
-    Ndb* elastic_file_provenance_tailer_connection = create_ndb_connection(mDatabaseName);
-    Ndb* elastic_file_provenance_tailer_recovery_connection = mRecovery ? create_ndb_connection(mDatabaseName) : nullptr;
-    mFileProvenanceTableTailer = new FileProvenanceTableTailer(
-        elastic_file_provenance_tailer_connection, elastic_file_provenance_tailer_recovery_connection,
-        mPollMaxTimeToWait, mBarrier, mProvFileLRUCap, mProvCoreLRUCap);
-
-    SConn* file_prov_hops_connections = new SConn[mFileProvenanceTU.mNumReaders];
-    for (int i = 0; i < mFileProvenanceTU.mNumReaders; i++) {
-      file_prov_hops_connections[i] = create_ndb_connection(mDatabaseName);
-    }
-    mFileProvenanceElasticDataReaders = new FileProvenanceElasticDataReaders(file_prov_hops_connections,
-      mFileProvenanceTU.mNumReaders, mHopsworksEnabled, mFileProvenanceElastic, mProvFileLRUCap, mProvCoreLRUCap, mLRUCap);
-    mFileProvenanceBatcher = new RCBatcher<FileProvenanceRow, SConn>(
-      mFileProvenanceTableTailer, mFileProvenanceElasticDataReaders,
-      mFileProvenanceTU.mWaitTime, mFileProvenanceTU.mBatchSize);
-  }
-  if (mAppProvenanceTU.isEnabled()) {
-    //app
-    Ndb* ndb_elastic_app_provenance_conn = create_ndb_connection(mDatabaseName);
-    mAppProvenanceElastic = new AppProvenanceElastic(mElasticClientConfig, mElasticAppProvenanceIndex,
-      mElasticIssueTime, mElasticBatchsize, mStats, ndb_elastic_app_provenance_conn);
-
-    Ndb* elastic_app_provenance_tailer_connection = create_ndb_connection(mDatabaseName);
-    Ndb* elastic_app_provenance_tailer_recovery_connection = mRecovery ? create_ndb_connection(mDatabaseName) : nullptr;
-    mAppProvenanceTableTailer = new AppProvenanceTableTailer(
-        elastic_app_provenance_tailer_connection, elastic_app_provenance_tailer_recovery_connection,
-        mPollMaxTimeToWait, mBarrier);
-
-    SConn* elastic_app_provenance_connections = new SConn[mAppProvenanceTU.mNumReaders];
-    for (int i = 0; i < mAppProvenanceTU.mNumReaders; i++) {
-      elastic_app_provenance_connections[i] = create_ndb_connection(mDatabaseName);
-    }
-    mAppProvenanceElasticDataReaders = new AppProvenanceElasticDataReaders(elastic_app_provenance_connections, 
-      mAppProvenanceTU.mNumReaders, mHopsworksEnabled, mAppProvenanceElastic);
-    mAppProvenanceBatcher = new RCBatcher<AppProvenanceRow, SConn>(
-      mAppProvenanceTableTailer, mAppProvenanceElasticDataReaders,
-      mAppProvenanceTU.mWaitTime, mAppProvenanceTU.mBatchSize);
-  }
-
-
-  if(mHiveCleaner) {
-    Ndb *tbls_tailer_connection = create_ndb_connection(mHiveMetaDatabaseName);
-    mTblsTailer = new TBLSTailer(tbls_tailer_connection, mPollMaxTimeToWait,
-        mBarrier);
-
-    Ndb *sds_tailer_connection = create_ndb_connection(mHiveMetaDatabaseName);
-    mSDSTailer = new SDSTailer(sds_tailer_connection, mPollMaxTimeToWait,
-        mBarrier);
-
-    Ndb *ischema_tailer_connection = create_ndb_connection(mHiveMetaDatabaseName);
-    mISCHEMATailer = new ISCHEMATailer(ischema_tailer_connection, mPollMaxTimeToWait,
-        mBarrier);
-
-    Ndb *dbs_tailer_connection = create_ndb_connection(mHiveMetaDatabaseName);
-    mDBSTailer = new DBSTailer(dbs_tailer_connection, mPollMaxTimeToWait,
-        mBarrier);
-
-    Ndb *serdes_tailer_connection = create_ndb_connection(mHiveMetaDatabaseName);
-    mSERDESTailer = new SERDESTailer(serdes_tailer_connection, mPollMaxTimeToWait,
-        mBarrier);
-
-    Ndb *cds_tailer_connection = create_ndb_connection(mHiveMetaDatabaseName);
-    mCDSTailer = new CDSTailer(cds_tailer_connection, mPollMaxTimeToWait,
-        mBarrier);
-
-    Ndb *part_tailer_connection = create_ndb_connection(mHiveMetaDatabaseName);
-    mPARTTailer = new PARTTailer(part_tailer_connection, mPollMaxTimeToWait,
-                               mBarrier);
-
-    Ndb *idxs_tailer_connection = create_ndb_connection(mHiveMetaDatabaseName);
-    mIDXSTailer = new IDXSTailer(idxs_tailer_connection, mPollMaxTimeToWait,
-                                 mBarrier);
-
-    Ndb *skl_tailer_connection = create_ndb_connection(mHiveMetaDatabaseName);
-    mSkewedLocTailer = new SkewedLocTailer(skl_tailer_connection,
-        mPollMaxTimeToWait, mBarrier);
-
-    Ndb *skv_tailer_connection = create_ndb_connection(mHiveMetaDatabaseName);
-    mSkewedValuesTailer = new SkewedValuesTailer(skv_tailer_connection,
-        mPollMaxTimeToWait, mBarrier);
+    // ops_log has a row per project or dataset change: a fraction of the room is plenty.
+    int capacity = std::max(1000, mMaxPendingEvents / 10);
+    Admission* admission = new Admission(capacity);
+    Admission::registerFor(LogType::HOPSWORKSLOG, admission);
+    mhopsworksOpsLogTailer = new HopsworksOpsLogTailer(create_event_ndb_connection(mMetaDatabaseName, mEventBufferMaxMB),
+        mPollMaxTimeToWait, mBarrier, CatchUpConf{create_ndb_connection(mMetaDatabaseName), admission,
+        static_cast<size_t>(capacity / 2), [this]() { return create_event_ndb_connection(mMetaDatabaseName, mEventBufferMaxMB); }, logFollowed, eventsMissed},
+        mProjectsElasticSearch, mLRUCap, mElasticSearchIndex,
+        [this](Int64 datasetInodeId, bool withFiles) { return indexDataset(datasetInodeId, withFiles); });
   }
 
   if(mStats) {
-    std::vector<MetricsProvider*> providers;
+    std::vector<MetricsProvider*> providers = {mLease};
     if(mMutationsTU.isEnabled()){
       providers.push_back(mProjectsElasticSearch);
-    }
-    if(mFileProvenanceTU.isEnabled()){
-      providers.push_back(mFileProvenanceElastic);
-    }
-    if(mAppProvenanceTU.isEnabled()){
-      providers.push_back(mAppProvenanceElastic);
     }
     mMetricsProviders = new MetricsProviders(providers);
     mHttpServer = new HttpServer(mMetricsServer, *mMetricsProviders);
@@ -278,16 +214,43 @@ void Notifier::setup() {
   mConnectionChecker = boost::thread(&Notifier::connectionCheck, this);
 }
 
+bool Notifier::indexDataset(Int64 datasetInodeId, bool withFiles) {
+  ptime start = getCurrentTime();
+  std::unique_ptr<Ndb> hops(create_ndb_connection(mDatabaseName));
+  INodeTable inodes(mLRUCap);
+  INodeRow dataset;
+  const auto exists = [&]() {
+    withNdbRetry("Reading dataset " + std::to_string(datasetInodeId), [&]() {
+      dataset = inodes.getByInodeId(hops.get(), datasetInodeId);
+    });
+    return dataset.mId == datasetInodeId;
+  };
+  if (!exists()) {
+    return false;
+  }
+  // Without the fs mutations, or without metadata on in HopsFS, nothing would keep the files' documents current.
+  if (!withFiles || !mMutationsTU.isEnabled() || !dataset.mMetaEnabled) {
+    return true;
+  }
+  mSubtreeWalker->index(dataset, datasetInodeId);
+  int files = mSubtreeWalker->walk(hops.get(), inodes, datasetInodeId, datasetInodeId);
+  LOG_INFO("Dataset " << dataset.mName << " [" << datasetInodeId << "] indexed with the " << files
+           << " files/directories already in it in " << getTimeDiffInMilliseconds(start, getCurrentTime()) << " msec");
+  // The walk can take minutes, in which the row of its deletion was handled.
+  return exists();
+}
+
 void Notifier::connectionCheck(){
   NdbDictionary::Dictionary *myDict = mTestConnection->getDictionary();
-  NdbDictionary::Dictionary::List myList;
   while (true) {
+    NdbDictionary::Dictionary::List myList;
+    // Only reports: the tailers resubscribe and the readers and lanes retry while RonDB is away.
     if(myDict->listIndexes(myList, "hdfs_metadata_log")){
-      LOG_INFO("RonDB connection checker - failed to connect");
-      LOG_NDB_API_FATAL("hdfs_metadata_log", myDict->getNdbError());
+      LOG_WARN("RonDB connection checker - failed: " << myDict->getNdbError().message);
+    } else {
+      LOG_INFO("RonDB connection checker - success");
     }
-    LOG_INFO("RonDB connection checker - success");
-    boost::this_thread::sleep(boost::posix_time::milliseconds(mPollMaxTimeToWait * 20));
+    boost::this_thread::sleep(boost::posix_time::milliseconds(std::max(1000, mPollMaxTimeToWait * 20)));
   }
 }
 
