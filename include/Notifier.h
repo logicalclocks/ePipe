@@ -89,9 +89,9 @@ private:
   Ndb * mTestConnection;
   boost::thread mConnectionChecker;
   void connectionCheck();
-  // Indexes a dataset and the files already in it; nothing when it is gone or has metadata off. Returns once
-  // OpenSearch has them.
-  void indexDataset(Int64 datasetInodeId);
+  // Whether the directory of a dataset exists. With withFiles, also indexes the files already in it, unless it has metadata
+  // off, and returns once OpenSearch has them.
+  bool indexDataset(Int64 datasetInodeId, bool withFiles);
 };
 
 #endif /* NOTIFIER_H */

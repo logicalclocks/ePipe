@@ -23,6 +23,7 @@
 #include "Utils.h"
 #include "Admission.h"
 #include "tables/DBWatchTable.h"
+#include <chrono>
 #include <functional>
 #include <limits>
 
@@ -43,6 +44,8 @@ struct CatchUpConf {
   std::function<Ndb*()> mNewNdb;
   // Told true once the tailer is subscribed to its log's events, and false when it no longer is.
   std::function<void(bool)> mFollowing;
+  // Told how many rows were found in the log whose events never came.
+  std::function<void(size_t)> mMissed;
 };
 
 /*
@@ -55,6 +58,9 @@ struct CatchUpConf {
  * epoch of those GCIs has arrived; events of GCIs from the cut on are held back and passed on
  * after the read. The two sets do not overlap, and every row of a file read from the log is
  * older than every event of it held back, so a file's changes stay in order.
+ *
+ * RonDB does not report every event it loses, as when a data node stops. So the tailer looks for rows
+ * in the log that never came as events, and subscribes again when no epoch arrives any more.
  */
 template<typename TableRow>
 class TableTailer {
@@ -111,6 +117,7 @@ private:
   void resubscribe(const std::string& why, bool clusterFailure);
   void poll();
   void endEpoch();
+  void checkLog();
   bool admit(const std::vector<Event>& events);
   void deliver(std::vector<Event>& events, Uint64 gci);
   void startCatchUp(const std::string& why);
@@ -119,6 +126,11 @@ private:
   void replay();
   bool isLogTailer() const;
   const char* getEventName(NdbDictionary::Event::TableEvent event);
+
+  typedef std::chrono::steady_clock Clock;
+  // An epoch comes ten times a second. Longer than RonDB takes to give up a data node that hangs.
+  static constexpr std::chrono::seconds EPOCH_TIMEOUT{60};
+  static constexpr std::chrono::seconds LOG_CHECK_INTERVAL{60};
 
   bool mStarted;
   boost::thread mThread;
@@ -145,6 +157,9 @@ private:
   // The highest GCI of a whole epoch since the subscription started; 0 before the first.
   Uint64 mLastGci;
   Uint64 mLastDeliveredGci;
+  // When the last whole epoch came, or the subscription started.
+  Clock::time_point mLastEpochAt;
+  Clock::time_point mLogCheckedAt;
 
   Mode mMode;
   // 0 until the first epoch after a subscription sets it.
@@ -160,6 +175,11 @@ private:
 };
 
 template<typename TableRow>
+constexpr std::chrono::seconds TableTailer<TableRow>::EPOCH_TIMEOUT;
+template<typename TableRow>
+constexpr std::chrono::seconds TableTailer<TableRow>::LOG_CHECK_INTERVAL;
+
+template<typename TableRow>
 TableTailer<TableRow>::TableTailer(Ndb* ndb, DBWatchTable<TableRow>* table,
     const int poll_maxTimeToWait, const Barrier barrier, CatchUpConf catchUp)
 : mNdbConnection(ndb), mStarted(false), mEventName(Utils::concat("tail-", table->getName())),
@@ -172,7 +192,7 @@ TableTailer<TableRow>::TableTailer(Ndb* ndb, DBWatchTable<TableRow>* table,
 template<typename TableRow>
 TableTailer<TableRow>::TableTailer(Ndb* ndb, DBWatchTable<TableRow>* table,
     const int poll_maxTimeToWait, const Barrier barrier)
-: TableTailer(ndb, table, poll_maxTimeToWait, barrier, CatchUpConf{nullptr, nullptr, 0, nullptr, nullptr}) {
+: TableTailer(ndb, table, poll_maxTimeToWait, barrier, CatchUpConf{nullptr, nullptr, 0, nullptr, nullptr, nullptr}) {
 }
 
 template<typename TableRow>
@@ -211,6 +231,8 @@ void TableTailer<TableRow>::run() {
         sweep();
       } else if (mMode == REPLAY) {
         replay();
+      } else if (mMode == LIVE) {
+        checkLog();
       }
     }
   } catch (boost::thread_interrupted&) {
@@ -231,6 +253,7 @@ void TableTailer<TableRow>::createListenerEvent() {
     myEvent.addTableEvent(mTable->getEvent(i));
   }
   myEvent.addTableEvent(NdbDictionary::Event::TE_DROP);
+  myEvent.addTableEvent(NdbDictionary::Event::TE_NODE_FAILURE);
   myEvent.setReportOptions(NdbDictionary::Event::ER_UPDATED | NdbDictionary::Event::ER_DDL);
   for (strvec_size_type i = 0; i < mTable->getNoColumns(); i++) {
     myEvent.addEventColumn(mTable->getColumn(i).c_str());
@@ -286,6 +309,7 @@ void TableTailer<TableRow>::subscribe() {
       }
       LOG_INFO(mTable->getName() << " subscribed to its events");
       mSubscribedAt = Utils::getCurrentTime();
+      mLastEpochAt = Clock::now();
       if (mCatchUp.mFollowing) {
         mCatchUp.mFollowing(true);
       }
@@ -344,6 +368,8 @@ void TableTailer<TableRow>::poll() {
   if (mNdbConnection->pollEvents2(timeout) < 0) {
     LOG_WARN(mTable->getName() << " failed to poll for events: " << mNdbConnection->getNdbError().message);
   }
+  // Not the time after the events are handled, which can take long while OpenSearch or Kafka is away.
+  const Clock::time_point polledAt = Clock::now();
   NdbEventOperation* op;
   while ((op = mNdbConnection->nextEvent2()) != nullptr) {
     Uint64 epoch = op->getEpoch();
@@ -390,6 +416,38 @@ void TableTailer<TableRow>::poll() {
   if (!mNdbConnection->isExpectingHigherQueuedEpochs()
       && Utils::getTimeDiffInSeconds(mSubscribedAt, Utils::getCurrentTime()) > 5) {
     resubscribe("cluster failure", true);
+  } else if (polledAt - mLastEpochAt > EPOCH_TIMEOUT) {
+    // RonDB's client waits for ever for the first epoch that it has not got from every data node.
+    resubscribe("no epoch for " + std::to_string(EPOCH_TIMEOUT.count()) + " s", false);
+  }
+}
+
+// Every row of a GCI whose epochs have all come was admitted, and is released only once it is deleted.
+template<typename TableRow>
+void TableTailer<TableRow>::checkLog() {
+  if (!isLogTailer() || Clock::now() - mLogCheckedAt < LOG_CHECK_INTERVAL) {
+    return;
+  }
+  // Taken before the read, which can give rows that are released while it runs.
+  const boost::unordered_set<std::string> inPipeline = mCatchUp.mAdmission->keys();
+  size_t missed = 0;
+  try {
+    mTable->scanLog(mCatchUp.mScanNdb, std::numeric_limits<Int64>::min(), [&](const TableRow& row, Uint64 gci, Int64) {
+      // More epochs of the last GCI may come.
+      if (gci < mLastGci && !mTable->staysInLog(row) && inPipeline.find(mTable->getPKStr(row)) == inPipeline.end()) {
+        missed++;
+      }
+      return true;
+    });
+  } catch (const NdbRetryableError& e) {
+    LOG_WARN(mTable->getName() << " could not look for all missed events: " << e.what());
+  }
+  mLogCheckedAt = Clock::now();
+  if (missed > 0) {
+    if (mCatchUp.mMissed) {
+      mCatchUp.mMissed(missed);
+    }
+    startCatchUp("the events of " + std::to_string(missed) + " rows never came");
   }
 }
 
@@ -401,6 +459,7 @@ void TableTailer<TableRow>::endEpoch() {
   bool lost = mEpochLost;
   mEpochLost = false;
   mEpoch = 0;
+  mLastEpochAt = Clock::now();
   mLastGci = std::max(mLastGci, gci);
 
   if (mMode == LIVE) {
@@ -508,7 +567,7 @@ void TableTailer<TableRow>::sweep() {
   Int64 resumeAt = mCursor;
   try {
     mTable->scanLog(mCatchUp.mScanNdb, mCursor, [&](const TableRow& row, Uint64 gci, Int64 key) {
-      if (gci >= mCutGci) {
+      if (gci >= mCutGci || mTable->staysInLog(row)) {
         return true;
       }
       std::string pk = mTable->getPKStr(row);

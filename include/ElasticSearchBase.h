@@ -39,6 +39,8 @@ public:
   static std::atomic<bool> sRebuilding;
   // The logs whose events ePipe does not get: all while it waits for RonDB or OpenSearch at start or rebuilds the index.
   static std::atomic<int> sLogsNotFollowed;
+  // Log rows that ePipe found in the logs because RonDB never gave their events.
+  static std::atomic<Uint64> sMissedEvents;
   // Documents OpenSearch rejected since ePipe started, those of a rebuild included.
   static std::atomic<Uint64> sRejectedDocuments;
 

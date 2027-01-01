@@ -22,6 +22,7 @@
 
 std::atomic<bool> ElasticSearchBase::sRebuilding(false);
 std::atomic<int> ElasticSearchBase::sLogsNotFollowed(1);
+std::atomic<Uint64> ElasticSearchBase::sMissedEvents(0);
 std::atomic<Uint64> ElasticSearchBase::sRejectedDocuments(0);
 
 ElasticSearchBase::ElasticSearchBase(const HttpClientConfig
@@ -112,6 +113,7 @@ std::string ElasticSearchBase::getMetrics(){
   out << "epipe_fs_rejected_documents_total " << sRejectedDocuments << std::endl;
   out << "epipe_fs_rebuilding " << (sRebuilding ? 1 : 0) << std::endl;
   out << "epipe_fs_following_logs " << (sLogsNotFollowed == 0 ? 1 : 0) << std::endl;
+  out << "epipe_fs_missed_events_total " << sMissedEvents << std::endl;
   boost::lock_guard<boost::mutex> guard(mCountersLock);
   out << mCounters->getMetrics(mCurrentQueueSize, failing, failedSince);
   return out.str();

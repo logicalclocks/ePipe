@@ -396,17 +396,39 @@ public:
     return inode;
   }
 
+  // The inodes that exist, without the names of their users and groups.
+  INodeMap getByInodeIds(Ndb* connection, const std::vector<Int64>& ids) {
+    INodeMap result;
+    if (ids.empty()) {
+      return result;
+    }
+    if (!hasUniqueIdIndex(connection)) {
+      for (Int64 id : ids) {
+        INodeRow row = getByInodeId(connection, id);
+        if (row.mId == id) {
+          result[id] = row;
+        }
+      }
+      return result;
+    }
+    AnyVec keys;
+    for (Int64 id : ids) {
+      AnyMap key;
+      key[3] = id;
+      keys.push_back(key);
+    }
+    for (const INodeRow& row : doReadByUniqueIndex(connection, INODE_ID_UNIQUE_INDEX, keys)) {
+      result[row.mId] = row;
+    }
+    return result;
+  }
+
   // A point lookup when inode_id_unique exists, otherwise a scan of every partition.
   INodeRow getByInodeId(Ndb* connection, Int64 inodeId) {
     AnyMap key;
     key[3] = inodeId;
-    if (!mHasUniqueIdIndex) {
-      // The schema upgrade swallows a failed build of inode_id_unique, so it may be missing.
-      mHasUniqueIdIndex = hasIndex(connection, INODE_ID_UNIQUE_INDEX);
-      LOG_INFO("hdfs_inodes lookups by id use " << (mHasUniqueIdIndex.get() ? INODE_ID_UNIQUE_INDEX : INODE_ID_INDEX));
-    }
-    INodeVec inodes = mHasUniqueIdIndex.get() ? doReadByUniqueIndex(connection, INODE_ID_UNIQUE_INDEX, key)
-                                              : doRead(connection, INODE_ID_INDEX, key);
+    INodeVec inodes = hasUniqueIdIndex(connection) ? doReadByUniqueIndex(connection, INODE_ID_UNIQUE_INDEX, key)
+                                                   : doRead(connection, INODE_ID_INDEX, key);
     INodeRow row;
     if (inodes.size() > 1) {
       LOG_ERROR("INodeId must be unique, got " << inodes.size()
@@ -495,6 +517,15 @@ public:
   }
 
 private:
+  bool hasUniqueIdIndex(Ndb* connection) {
+    if (!mHasUniqueIdIndex) {
+      // The schema upgrade swallows a failed build of inode_id_unique, so it may be missing.
+      mHasUniqueIdIndex = hasIndex(connection, INODE_ID_UNIQUE_INDEX);
+      LOG_INFO("hdfs_inodes lookups by id use " << (mHasUniqueIdIndex.get() ? INODE_ID_UNIQUE_INDEX : INODE_ID_INDEX));
+    }
+    return mHasUniqueIdIndex.get();
+  }
+
   UserTable mUsersTable;
   GroupTable mGroupsTable;
   PlaceCache& mPlaces;

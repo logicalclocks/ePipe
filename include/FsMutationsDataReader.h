@@ -48,9 +48,27 @@ private:
 
   virtual void processAddedandDeleted(Fmq* data_batch, eBulk& bulk);
 
-  bool movedOutOfDeletedDataset(const FsMutationRow& row);
-  void createJSON(Fmq* pending, INodeMap& inodes, XAttrMap& xattrs, DatasetProjects& projects, eBulk& bulk,
-          Fmq& movedDirectories);
+  // The directories above the files of a batch, as they are read for it.
+  typedef INodeMap Directories;
+
+  // A file that has a document, and the dataset HopsFS logs its changes under.
+  struct Indexed {
+    INodeRow mInode;
+    Int64 mDatasetId;
+  };
+  typedef boost::unordered_map<Int64, Indexed> IndexedMap;
+
+  struct MovedDirectory {
+    FsMutationRow mRow;
+    Int64 mDatasetId;
+  };
+
+  boost::optional<int> projectOf(Int64 datasetINodeId, DatasetProjects& projects, const INodeRow& projectsInode);
+  IndexedMap getIndexed(Fmq* data_batch, DatasetProjects& projects, const INodeRow& projectsInode);
+  boost::optional<Int64> indexedDatasetOf(INodeRow inode, Directories& directories, DatasetProjects& projects,
+          const INodeRow& projectsInode);
+  void createJSON(Fmq* pending, INodeMap& inodes, XAttrMap& xattrs, const IndexedMap& indexed,
+          DatasetProjects& projects, eBulk& bulk, std::vector<MovedDirectory>& movedDirectories);
 };
 
 class FsMutationsDataReaders : public NdbDataReaders<FsMutationRow, MConn>{

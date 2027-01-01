@@ -116,6 +116,30 @@ def last_doc(ops, inode_id):
     return docs[-1] if docs else {}
 
 
+def merge(into, doc):
+    for key, value in doc.items():
+        if isinstance(value, dict) and isinstance(into.get(key), dict):
+            merge(into[key], value)
+        else:
+            into[key] = value
+
+
+def final_doc(ops, inode_id):
+    """What OpenSearch holds after the requests."""
+    document = None
+    for action, i, d in ops:
+        if i != inode_id:
+            continue
+        if action == "delete":
+            document = None
+        elif "script" in d:
+            (document or {}).get("xattr", {}).pop(d["script"]["params"]["name"], None)
+        else:
+            document = document or {}
+            merge(document, json.loads(json.dumps(d)))
+    return document
+
+
 def moved(ops):
     return all([
         expect(last_doc(ops, 52).get("name") == "2027" and last_doc(ops, 52).get("top_dir") == "2027",
@@ -191,6 +215,19 @@ def moves(ops):
         expect(actions(ops, 75)[-1] == "update" and actions(ops, 998) == ["delete"],
                "a row of a deleted dataset deletes only the document of a file that is gone too"),
         expect(xattr_names == {"note"}, "only xattrs of the user namespace indexed: %s" % sorted(xattr_names)),
+        expect(actions(ops, 75).count("delete") >= 3 and final_doc(ops, 75).get("name") == "a.txt"
+               and final_doc(ops, 75).get("top_dir") == "bob" and final_doc(ops, 75).get("dataset_id") == 4,
+               "late rows of a file's time outside its dataset write all of its document again"),
+        expect(any(i == 71 and d and "script" in d for a, i, d in ops)
+               and final_doc(ops, 71).get("xattr") == {"note": {"a": 1}},
+               "a late row of an xattr's removal writes the value it has now"),
+        expect(inode_doc(ops, 79, name="back.csv") and xattr_of(ops, 79, "note") and last_tags(ops, 79)
+               and final_doc(ops, 79).get("name") == "back.csv" and not final_doc(ops, 79).get("xattr")
+               and not final_doc(ops, 79).get("tags"),
+               "a file that lost its xattrs and tags while it was outside the dataset has none when it is back"),
+        expect(actions(ops, 997) == [] and actions(ops, 15) == [],
+               "late rows of the xattrs of a file without a document write none"),
+        expect(actions(ops, 996) == ["delete"], "the Add of a dataset whose directory is gone deletes its document"),
     ])
 
 
@@ -210,8 +247,10 @@ FILES = range(1000, 1300)
 
 
 def backlog(ops):
-    expected = {i: ["update", "update", "delete"] if i % 10 == 0 else ["update", "update", "update"] for i in FILES}
-    wrong = [i for i in FILES if actions(ops, i) != expected[i]]
+    expected = {i: ["delete"] * 3 if i % 10 == 0 else ["update"] * 3 for i in FILES}
+    times = {i: [d["timestamp"] for a, n, d in ops if n == i and d and "timestamp" in d] for i in FILES}
+    wrong = [i for i in FILES if actions(ops, i) != expected[i] or times[i] != sorted(times[i])
+             or i % 10 != 0 and times[i][-1] != 4]
     return all([
         expect(not wrong, "each change of 300 files indexed once and in order" +
                (": %s got %s" % (wrong[0], actions(ops, wrong[0])) if wrong else "")),

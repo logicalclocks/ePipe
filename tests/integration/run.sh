@@ -290,10 +290,13 @@ UPDATE hdfs_inodes SET size = 4321, logical_time = 3 WHERE id = 5;
 INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name)
 VALUES (4, 5, 3, 4, 4, 'café.csv', 2, 4, 4, 'café.csv');"
 wait_for "select count(*) from hops.hdfs_metadata_log" 0 "update consumed"
+# As HopsFS logs a move to a folder with metadata off.
 sql hops -e "
+UPDATE hdfs_inodes SET partition_id = 14, parent_id = 14 WHERE id = 5;
 INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name)
 VALUES (4, 5, 4, 4, 4, 'café.csv', 1, 4, 4, 'café.csv');"
 wait_for "select count(*) from hops.hdfs_metadata_log" 0 "delete consumed"
+sql hops -e "UPDATE hdfs_inodes SET partition_id = 4, parent_id = 4 WHERE id = 5;"
 sql hops -e "
 INSERT INTO hdfs_metadata_log (dataset_id, inode_id, logical_time, pk1, pk2, pk3, operation, inode_partition_id, inode_parent_id, inode_name)
 VALUES (7, 8, 1, 7, 7, 'td.csv', 0, 7, 7, 'td.csv'),
@@ -473,13 +476,19 @@ INSERT INTO hdfs_inodes (partition_id, parent_id, name, id, user_id, group_id, s
 VALUES (4, 4, 'held-dir', 70, 2, 2, 0, 0, 1, 0, 2, 0, 0, 0), (4, 4, 'now.csv', 71, 2, 2, 1, 0, 0, 0, 2, 0, 1, 1),
        (50, 50, 'moved.csv', 72, 2, 2, 1, 0, 0, 0, 2, 0, 0, 0), (4, 4, 'alice', 73, 2, 2, 0, 0, 1, 0, 1, 0, 0, 0),
        (73, 73, 'sub', 74, 2, 2, 0, 0, 1, 0, 1, 0, 0, 0), (74, 74, 'a.txt', 75, 2, 2, 1, 0, 0, 0, 1, 0, 0, 0),
-       (4, 4, 'bob', 76, 2, 2, 0, 0, 1, 0, 1, 0, 0, 0);
-INSERT INTO hdfs_xattrs (inode_id, namespace, name, value, num_parts, \`index\`) VALUES (71, 0, 'note', '{\"a\":1}', 1, 0), (71, 1, 'internal', '{\"b\":2}', 1, 0);"
+       (4, 4, 'bob', 76, 2, 2, 0, 0, 1, 0, 1, 0, 0, 0), (4, 4, 'back.csv', 79, 2, 2, 1, 0, 0, 0, 1, 0, 2, 0);
+INSERT INTO hdfs_xattrs (inode_id, namespace, name, value, num_parts, \`index\`) VALUES (71, 0, 'note', '{\"a\":1}', 1, 0), (71, 1, 'internal', '{\"b\":2}', 1, 0),
+       (79, 0, 'note', '{\"a\":1}', 1, 0), (79, 0, 'tag.owner', '{\"schema_id\":6,\"value\":\"1\"}', 1, 0);"
 start_epipe moves "hopsworks = true" "fs_mutations_tu = 500" "fs_mutations_tu = 5" "fs_mutations_tu = 2"
-sql hops -e "$(insert_log "(4, 71, 1, 4, 4, 'before.csv', 0, 4, 4, 'before.csv'), (4, 71, 2, 1, 1, 'internal', 10, 4, 4, 'before.csv'), (4, 72, 1, 50, 50, 'moved.csv', 0, 50, 50, 'moved.csv'), (4, 75, 1, 74, 74, 'a.txt', 0, 74, 74, 'a.txt')")"
+sql hops -e "$(insert_log "(4, 71, 1, 4, 4, 'before.csv', 0, 4, 4, 'before.csv'), (4, 71, 2, 1, 1, 'internal', 10, 4, 4, 'before.csv'), (4, 72, 1, 50, 50, 'moved.csv', 0, 50, 50, 'moved.csv'), (4, 75, 1, 74, 74, 'a.txt', 0, 74, 74, 'a.txt'), (4, 79, 1, 4, 4, 'back.csv', 0, 4, 4, 'back.csv')")"
 wait_for "select count(*) from hops.hdfs_metadata_log" 0 "rows of files that moved since consumed"
+# A file leaves, loses its xattrs where HopsFS logs no changes, and is back before ePipe reads the first of its rows.
+sql hops -e "DELETE FROM hdfs_xattrs WHERE inode_id = 79; UPDATE hdfs_inodes SET num_user_xattrs = 0 WHERE id = 79;
+$(insert_log "(4, 79, 2, 4, 4, 'back.csv', 1, 4, 4, 'back.csv'), (4, 79, 3, 4, 4, 'back.csv', 0, 4, 4, 'back.csv')")"
+wait_for "select count(*) from hops.hdfs_metadata_log" 0 "a file's short time outside the dataset consumed"
 # As HopsFS logs a move to a folder with metadata off, and one back.
-sql hops -e "$(insert_log "(4, 74, 2, 73, 73, 'sub', 1, 73, 73, 'sub'), (4, 75, 2, 74, 74, 'a.txt', 1, 74, 74, 'a.txt')")"
+sql hops -e "UPDATE hdfs_inodes SET partition_id = 14, parent_id = 14 WHERE id = 74;
+$(insert_log "(4, 74, 2, 73, 73, 'sub', 1, 73, 73, 'sub'), (4, 75, 2, 74, 74, 'a.txt', 1, 74, 74, 'a.txt')")"
 wait_for "select count(*) from hops.hdfs_metadata_log" 0 "a folder that left the dataset consumed"
 sql hops -e "UPDATE hdfs_inodes SET partition_id = 76, parent_id = 76 WHERE id = 74;
 $(insert_log "(4, 74, 3, 76, 76, 'sub', 0, 76, 76, 'sub'), (4, 75, 3, 74, 74, 'a.txt', 0, 74, 74, 'a.txt')")"
@@ -487,6 +496,16 @@ wait_for "select count(*) from hops.hdfs_metadata_log" 0 "its return consumed"
 # A row of a dataset that was deleted after the file moved out of it, and one of a file that went with it.
 sql hops -e "$(insert_log "(999, 75, 4, 74, 74, 'a.txt', 3, 74, 74, 'a.txt'), (999, 998, 4, 999, 999, 'gone.txt', 3, 999, 999, 'gone.txt')")"
 wait_for "select count(*) from hops.hdfs_metadata_log" 0 "rows of a deleted dataset consumed"
+# Rows whose events RonDB did not deliver come after the newer rows of their file: of its move out, of its time in a
+# dataset that is not indexed, of an xattr that was removed and set again, and of the xattrs of a file that is gone and
+# of one that left.
+sql hops -e "$(insert_log "(4, 75, 5, 74, 74, 'a.txt', 1, 74, 74, 'a.txt'), (7, 75, 5, 74, 74, 'a.txt', 2, 74, 74, 'a.txt'), (4, 71, 3, 1, 0, 'note', 13, 4, 4, 'now.csv'), (4, 997, 3, 1, 0, 'note', 12, 4, 4, 'gone.csv'), (4, 997, 4, 1, 0, 'tag.owner', 13, 4, 4, 'gone.csv'), (4, 15, 3, 1, 0, 'note', 13, 4, 4, 'run.log')")"
+wait_for "select count(*) from hops.hdfs_metadata_log" 0 "rows that come late consumed"
+# The Add of a dataset whose directory is gone, while Hopsworks still has to delete the dataset itself.
+sql hopsworks -e "INSERT INTO dataset (id, inode_name, projectId, description, public_ds, searchable, dstype) VALUES (1070, 'leaving', 119, '', 0, 1, 0);
+INSERT INTO ops_log (op_id, op_on, op_type, project_id, dataset_id, inode_id) VALUES (1070, 0, 0, 119, 996, 996);"
+wait_for "select count(*) from hopsworks.ops_log" 0 "the Add of a dataset being deleted consumed"
+sql hopsworks -e "DELETE FROM dataset WHERE id = 1070;"
 sleep 1
 cp "$WORK/bulk.jsonl" "$WORK/bulk-moves.jsonl"
 python3 -I "$HERE/check.py" moves "$WORK/bulk-moves.jsonl" || FAILED=1
@@ -591,6 +610,11 @@ wait_for "select count(*) from hops.hdfs_metadata_log" 0 "an update of 270 files
 sleep 1
 stop_epipe
 python3 -I "$HERE/check.py" backlog "$WORK/bulk.jsonl" || FAILED=1
+# The next scenarios write all 300 files.
+sql hops -e "
+INSERT INTO hdfs_inodes (partition_id, parent_id, name, id, user_id, group_id, size, quota_enabled, is_dir, under_construction, logical_time, meta_enabled)
+WITH RECURSIVE n(i) AS (SELECT 1000 UNION ALL SELECT i + 10 FROM n WHERE i < 1290)
+SELECT 4, 4, CONCAT('f', i, '.csv'), i, 2, 2, i, 0, 0, 0, 3, 0 FROM n;"
 expect_log backlog "hdfs_metadata_log caught up (start): 630 rows from the log" "the backlog read from the log in passes the room allows"
 expect_log backlog "hdfs_metadata_log catches up from the log: the pipeline is full" "events that found no room read from the log"
 

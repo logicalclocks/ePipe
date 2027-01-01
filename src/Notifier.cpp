@@ -163,12 +163,13 @@ void Notifier::setup() {
 
 
   auto logFollowed = [](bool followed) { ElasticSearchBase::sLogsNotFollowed += followed ? -1 : 1; };
+  auto eventsMissed = [](size_t rows) { ElasticSearchBase::sMissedEvents += rows; };
   if (mMutationsTU.isEnabled()) {
     Admission* admission = new Admission(mMaxPendingEvents);
     Admission::registerFor(LogType::FSLOG, admission);
     mFsMutationsTableTailer = new FsMutationsTableTailer(create_event_ndb_connection(mDatabaseName),
         mPollMaxTimeToWait, mBarrier, CatchUpConf{create_ndb_connection(mDatabaseName), admission,
-        static_cast<size_t>(mMaxPendingEvents / 2), [this]() { return create_event_ndb_connection(mDatabaseName); }, logFollowed});
+        static_cast<size_t>(mMaxPendingEvents / 2), [this]() { return create_event_ndb_connection(mDatabaseName); }, logFollowed, eventsMissed});
 
     MConn* mutations_connections = new MConn[mMutationsTU.mNumReaders];
     for (int i = 0; i < mMutationsTU.mNumReaders; i++) {
@@ -191,9 +192,9 @@ void Notifier::setup() {
     Admission::registerFor(LogType::HOPSWORKSLOG, admission);
     mhopsworksOpsLogTailer = new HopsworksOpsLogTailer(create_event_ndb_connection(mMetaDatabaseName),
         mPollMaxTimeToWait, mBarrier, CatchUpConf{create_ndb_connection(mMetaDatabaseName), admission,
-        static_cast<size_t>(capacity / 2), [this]() { return create_event_ndb_connection(mMetaDatabaseName); }, logFollowed},
+        static_cast<size_t>(capacity / 2), [this]() { return create_event_ndb_connection(mMetaDatabaseName); }, logFollowed, eventsMissed},
         mProjectsElasticSearch, mLRUCap, mElasticSearchIndex,
-        [this](Int64 datasetInodeId) { indexDataset(datasetInodeId); });
+        [this](Int64 datasetInodeId, bool withFiles) { return indexDataset(datasetInodeId, withFiles); });
   }
 
   if(mStats) {
@@ -209,11 +210,7 @@ void Notifier::setup() {
   mConnectionChecker = boost::thread(&Notifier::connectionCheck, this);
 }
 
-void Notifier::indexDataset(Int64 datasetInodeId) {
-  // Without the fs mutations nothing would keep the files' documents current.
-  if (!mMutationsTU.isEnabled()) {
-    return;
-  }
+bool Notifier::indexDataset(Int64 datasetInodeId, bool withFiles) {
   ptime start = getCurrentTime();
   std::unique_ptr<Ndb> hops(create_ndb_connection(mDatabaseName));
   INodeTable inodes(mLRUCap);
@@ -221,14 +218,18 @@ void Notifier::indexDataset(Int64 datasetInodeId) {
   withNdbRetry("Reading dataset " + std::to_string(datasetInodeId), [&]() {
     dataset = inodes.getByInodeId(hops.get(), datasetInodeId);
   });
-  // Without metadata on, HopsFS logs none of the dataset's changes and its documents would go stale.
-  if (dataset.mId != datasetInodeId || !dataset.mMetaEnabled) {
-    return;
+  if (dataset.mId != datasetInodeId) {
+    return false;
+  }
+  // Without the fs mutations, or without metadata on in HopsFS, nothing would keep the files' documents current.
+  if (!withFiles || !mMutationsTU.isEnabled() || !dataset.mMetaEnabled) {
+    return true;
   }
   mSubtreeWalker->index(dataset, datasetInodeId);
   int files = mSubtreeWalker->walk(hops.get(), inodes, datasetInodeId, datasetInodeId);
   LOG_INFO("Dataset " << dataset.mName << " [" << datasetInodeId << "] indexed with the " << files
            << " files/directories already in it in " << getTimeDiffInMilliseconds(start, getCurrentTime()) << " msec");
+  return true;
 }
 
 Ndb* Notifier::create_event_ndb_connection(const char* database) {
