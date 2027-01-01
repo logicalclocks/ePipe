@@ -476,7 +476,8 @@ INSERT INTO hdfs_inodes (partition_id, parent_id, name, id, user_id, group_id, s
 VALUES (4, 4, 'held-dir', 70, 2, 2, 0, 0, 1, 0, 2, 0, 0, 0), (4, 4, 'now.csv', 71, 2, 2, 1, 0, 0, 0, 2, 0, 1, 1),
        (50, 50, 'moved.csv', 72, 2, 2, 1, 0, 0, 0, 2, 0, 0, 0), (4, 4, 'alice', 73, 2, 2, 0, 0, 1, 0, 1, 0, 0, 0),
        (73, 73, 'sub', 74, 2, 2, 0, 0, 1, 0, 1, 0, 0, 0), (74, 74, 'a.txt', 75, 2, 2, 1, 0, 0, 0, 1, 0, 0, 0),
-       (4, 4, 'bob', 76, 2, 2, 0, 0, 1, 0, 1, 0, 0, 0), (4, 4, 'back.csv', 79, 2, 2, 1, 0, 0, 0, 1, 0, 2, 0);
+       (4, 4, 'bob', 76, 2, 2, 0, 0, 1, 0, 1, 0, 0, 0), (4, 4, 'back.csv', 79, 2, 2, 1, 0, 0, 0, 1, 0, 2, 0),
+       (4, 4, 'open.csv', 92, 2, 2, 0, 0, 0, 1, 1, 0, 0, 0);
 INSERT INTO hdfs_xattrs (inode_id, namespace, name, value, num_parts, \`index\`) VALUES (71, 0, 'note', '{\"a\":1}', 1, 0), (71, 1, 'internal', '{\"b\":2}', 1, 0),
        (79, 0, 'note', '{\"a\":1}', 1, 0), (79, 0, 'tag.owner', '{\"schema_id\":6,\"value\":\"1\"}', 1, 0);"
 start_epipe moves "hopsworks = true" "fs_mutations_tu = 500" "fs_mutations_tu = 5" "fs_mutations_tu = 2"
@@ -498,21 +499,35 @@ sql hops -e "$(insert_log "(999, 75, 4, 74, 74, 'a.txt', 3, 74, 74, 'a.txt'), (9
 wait_for "select count(*) from hops.hdfs_metadata_log" 0 "rows of a deleted dataset consumed"
 # Rows whose events RonDB did not deliver come after the newer rows of their file: of its move out, of its time in a
 # dataset that is not indexed, of an xattr that was removed and set again, and of the xattrs of a file that is gone and
-# of one that left.
-sql hops -e "$(insert_log "(4, 75, 5, 74, 74, 'a.txt', 1, 74, 74, 'a.txt'), (7, 75, 5, 74, 74, 'a.txt', 2, 74, 74, 'a.txt'), (4, 71, 3, 1, 0, 'note', 13, 4, 4, 'now.csv'), (4, 997, 3, 1, 0, 'note', 12, 4, 4, 'gone.csv'), (4, 997, 4, 1, 0, 'tag.owner', 13, 4, 4, 'gone.csv'), (4, 15, 3, 1, 0, 'note', 13, 4, 4, 'run.log')")"
+# of one that left. A file that is still open came back without a row.
+sql hops -e "$(insert_log "(4, 75, 5, 74, 74, 'a.txt', 1, 74, 74, 'a.txt'), (7, 75, 5, 74, 74, 'a.txt', 2, 74, 74, 'a.txt'), (4, 71, 3, 1, 0, 'note', 13, 4, 4, 'now.csv'), (4, 997, 3, 1, 0, 'note', 12, 4, 4, 'gone.csv'), (4, 997, 4, 1, 0, 'tag.owner', 13, 4, 4, 'gone.csv'), (4, 15, 3, 1, 0, 'note', 13, 4, 4, 'run.log'), (4, 92, 1, 4, 4, 'open.csv', 1, 4, 4, 'open.csv')")"
 wait_for "select count(*) from hops.hdfs_metadata_log" 0 "rows that come late consumed"
 # The Add of a dataset whose directory is gone, while Hopsworks still has to delete the dataset itself.
 sql hopsworks -e "INSERT INTO dataset (id, inode_name, projectId, description, public_ds, searchable, dstype) VALUES (1070, 'leaving', 119, '', 0, 1, 0);
 INSERT INTO ops_log (op_id, op_on, op_type, project_id, dataset_id, inode_id) VALUES (1070, 0, 0, 119, 996, 996);"
 wait_for "select count(*) from hopsworks.ops_log" 0 "the Add of a dataset being deleted consumed"
-sql hopsworks -e "DELETE FROM dataset WHERE id = 1070;"
+# A dataset that is deleted while ePipe walks it: OpenSearch does not answer for the file in it.
+touch "$WORK/hold"
+sql hops -e "
+INSERT INTO hdfs_inodes (partition_id, parent_id, name, id, user_id, group_id, size, quota_enabled, is_dir, under_construction, logical_time, meta_enabled, num_user_xattrs, num_sys_xattrs)
+VALUES (3, 3, 'brief', 90, 2, 2, 0, 0, 1, 0, 1, 1, 0, 0), (90, 90, 'held-dir.csv', 91, 2, 2, 1, 0, 0, 0, 1, 0, 0, 0);"
+sql hopsworks -e "INSERT INTO dataset (id, inode_name, projectId, description, public_ds, searchable, dstype) VALUES (1090, 'brief', 119, '', 0, 1, 0);
+INSERT INTO ops_log (op_id, op_on, op_type, project_id, dataset_id, inode_id) VALUES (1090, 0, 0, 119, 90, 90);"
+for _ in $(seq 1 30); do grep -qF 'held-dir.csv' "$WORK/bulk.jsonl" && break; sleep 1; done
+sql hops -e "DELETE FROM hdfs_inodes WHERE id IN (90, 91);
+$(insert_log "(90, 91, 2, 90, 90, 'held-dir.csv', 1, 90, 90, 'held-dir.csv'), (90, 90, 2, 3, 3, 'brief', 1, 3, 3, 'brief')")"
+wait_for "select count(*) from hops.hdfs_metadata_log where inode_id = 90" 0 "the row of its deletion consumed"
+rm "$WORK/hold"
+wait_for "select count(*) from hopsworks.ops_log" 0 "the Add of a dataset deleted meanwhile consumed"
+wait_for "select count(*) from hops.hdfs_metadata_log" 0 "the row of its file consumed"
+sql hopsworks -e "DELETE FROM dataset WHERE id IN (1070, 1090);"
 sleep 1
 cp "$WORK/bulk.jsonl" "$WORK/bulk-moves.jsonl"
 python3 -I "$HERE/check.py" moves "$WORK/bulk-moves.jsonl" || FAILED=1
 # An empty directory, so nothing below it keeps the walk busy.
 touch "$WORK/hold"
 sql hops -e "$(insert_log "(4, 70, 2, 4, 4, 'held-dir', 3, 4, 4, 'held-dir')")"
-for _ in $(seq 1 30); do grep -q held-dir "$WORK/bulk.jsonl" && break; sleep 1; done
+for _ in $(seq 1 30); do grep -qF 'held-dir\"' "$WORK/bulk.jsonl" && break; sleep 1; done
 sleep 3
 wait_for "select count(*) from hops.hdfs_metadata_log" 1 "the log row of a directory's rename kept until OpenSearch has the directory"
 kill -9 "$EPIPE_PID"; wait "$EPIPE_PID" 2>/dev/null || true; EPIPE_PID=""

@@ -216,7 +216,8 @@ def moves(ops):
                "a row of a deleted dataset deletes only the document of a file that is gone too"),
         expect(xattr_names == {"note"}, "only xattrs of the user namespace indexed: %s" % sorted(xattr_names)),
         expect(actions(ops, 75).count("delete") >= 3 and final_doc(ops, 75).get("name") == "a.txt"
-               and final_doc(ops, 75).get("top_dir") == "bob" and final_doc(ops, 75).get("dataset_id") == 4,
+               and final_doc(ops, 75).get("top_dir") == "bob" and final_doc(ops, 75).get("dataset_id") == 4
+               and final_doc(ops, 75).get("user") == "demo__meb10000" and final_doc(ops, 75).get("group") == "demo__ds",
                "late rows of a file's time outside its dataset write all of its document again"),
         expect(any(i == 71 and d and "script" in d for a, i, d in ops)
                and final_doc(ops, 71).get("xattr") == {"note": {"a": 1}},
@@ -228,6 +229,9 @@ def moves(ops):
         expect(actions(ops, 997) == [] and actions(ops, 15) == [],
                "late rows of the xattrs of a file without a document write none"),
         expect(actions(ops, 996) == ["delete"], "the Add of a dataset whose directory is gone deletes its document"),
+        expect(actions(ops, 92) == ["delete"], "a file that is open has no document until it is closed"),
+        expect(last_doc(ops, 90).get("name") == "brief" and final_doc(ops, 90) is None and final_doc(ops, 91) is None,
+               "a dataset deleted while ePipe walks it has no document afterwards"),
     ])
 
 
@@ -259,9 +263,10 @@ def backlog(ops):
 
 
 def missed(ops):
-    return expect(inode_doc(ops, 75, top_dir="carol") and last_doc(ops, 75).get("top_dir") == "alice",
+    document = final_doc(ops, 75) or {}
+    return expect(inode_doc(ops, 75, top_dir="carol") and document.get("top_dir") == "alice",
                   "a file whose folder moved while events were missed gets its new top directory: %s"
-                  % last_doc(ops, 75).get("top_dir"))
+                  % document.get("top_dir"))
 
 
 def lost(ops):

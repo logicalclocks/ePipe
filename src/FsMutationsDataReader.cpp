@@ -108,6 +108,8 @@ void FsMutationsDataReader::createJSON(Fmq* pending, INodeMap& inodes,
     FsMutationRow row = *it;
     const IndexedMap::const_iterator document = indexed.find(row.mInodeId);
     const bool hasDocument = document != indexed.end();
+    // HopsFS logs a file that is open once it is closed, and nothing when it is deleted before.
+    const bool isClosed = hasDocument && !document->second.mInode.mUnderConstruction;
     // The file was outside the datasets for a while. HopsFS logs no change for its document then, so all of it is
     // written again.
     bool returned = false;
@@ -117,7 +119,7 @@ void FsMutationsDataReader::createJSON(Fmq* pending, INodeMap& inodes,
         bulk.push(mFSLogTable.getLogRemovalHandler(row), row.mInodeId, row.mEventCreationTime, "");
         continue;
       }
-      if (!hasDocument) {
+      if (!isClosed) {
         // Outside a project's own datasets (DatasetRow::isIndexed). Deleting rather than dropping
         // the event also removes a document an older ePipe indexed for the file.
         LOG_DEBUG("Dataset " << row.mDatasetINodeId << " is not indexed, deleting " << row.mInodeId);
@@ -129,7 +131,7 @@ void FsMutationsDataReader::createJSON(Fmq* pending, INodeMap& inodes,
     }
     if (row.isINodeOperation()) {
       if (!returned && !row.requiresReadingINode()) {
-        if (!hasDocument) {
+        if (!isClosed) {
           bulk.push(mFSLogTable.getLogRemovalHandler(row), row.mInodeId, row.mEventCreationTime,
                   INodeRow::to_delete_json(mSearchIndex, row.mInodeId));
           continue;
@@ -139,7 +141,7 @@ void FsMutationsDataReader::createJSON(Fmq* pending, INodeMap& inodes,
 
       INodeRow inode;
       if (returned) {
-        inode = document->second.mInode;
+        inode = mInodesTable.withOwner(mNdbConnection.hopsConnection, document->second.mInode);
       } else if (inodes.find(row.mInodeId) != inodes.end()) {
         inode = inodes[row.mInodeId];
       } else {
