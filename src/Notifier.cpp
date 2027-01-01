@@ -219,10 +219,13 @@ bool Notifier::indexDataset(Int64 datasetInodeId, bool withFiles) {
   std::unique_ptr<Ndb> hops(create_ndb_connection(mDatabaseName));
   INodeTable inodes(mLRUCap);
   INodeRow dataset;
-  withNdbRetry("Reading dataset " + std::to_string(datasetInodeId), [&]() {
-    dataset = inodes.getByInodeId(hops.get(), datasetInodeId);
-  });
-  if (dataset.mId != datasetInodeId) {
+  const auto exists = [&]() {
+    withNdbRetry("Reading dataset " + std::to_string(datasetInodeId), [&]() {
+      dataset = inodes.getByInodeId(hops.get(), datasetInodeId);
+    });
+    return dataset.mId == datasetInodeId;
+  };
+  if (!exists()) {
     return false;
   }
   // Without the fs mutations, or without metadata on in HopsFS, nothing would keep the files' documents current.
@@ -233,7 +236,8 @@ bool Notifier::indexDataset(Int64 datasetInodeId, bool withFiles) {
   int files = mSubtreeWalker->walk(hops.get(), inodes, datasetInodeId, datasetInodeId);
   LOG_INFO("Dataset " << dataset.mName << " [" << datasetInodeId << "] indexed with the " << files
            << " files/directories already in it in " << getTimeDiffInMilliseconds(start, getCurrentTime()) << " msec");
-  return true;
+  // The walk can take minutes, in which the row of its deletion was handled.
+  return exists();
 }
 
 void Notifier::connectionCheck(){
